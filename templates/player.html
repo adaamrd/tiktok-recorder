@@ -358,7 +358,7 @@ function switchPlaylistPart(idx, autoPlay) {
   downloadBtn.href = item.video_url || '#';
   applyThumbUrl(item.thumb_url || '');
   EVENTS = item.events || [];
-  totalDuration = (vid.duration && isFinite(vid.duration)) ? vid.duration : (EVENTS.length > 0 ? Math.max(60, EVENTS[EVENTS.length - 1].t + 15) : 3600);
+  totalDuration = EVENTS.length > 0 ? Math.max(60, EVENTS[EVENTS.length - 1].t + 15) : 3600;
   seek.max = totalDuration;
   seek.value = 0;
   chatBox.innerHTML = '';
