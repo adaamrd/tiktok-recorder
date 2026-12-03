@@ -1,0 +1,30 @@
+name: Recorder Backup Watchdog
+
+on:
+  schedule:
+    - cron: '17 */3 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  ensure_alive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: tiktok-recorder-watchdog
+      cancel-in-progress: false
+    steps:
+      - name: Dispatch Recorder Only If Idle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ACTIVE=$(gh run list --workflow=recorder.yml --limit 20 --json status --jq '[.[] | select(.status=="in_progress" or .status=="queued" or .status=="waiting" or .status=="pending")] | length' 2>/dev/null || echo "1")
+          echo "Active/queued recorder runs: ${ACTIVE}"
+          if [ "${ACTIVE:-1}" -eq 0 ]; then
+            echo "No active recorder run found. Dispatching recorder.yml..."
+            gh workflow run recorder.yml -f hours=5
+          else
+            echo "Recorder already active or queued. Skipping."
+          fi
