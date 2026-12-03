@@ -18,6 +18,7 @@ from recorder.config import (
     OUT_DIR,
     PREVIEW_COOLDOWN_SEC,
     PREVIEW_INTERVAL_SEC,
+    PREVIEW_MIN_FREE_DISK_BYTES,
     PREVIEW_MIN_STREAM_BYTES,
     SNAPSHOT_POLL_INTERVAL_SEC,
     STALL_TIMEOUT_SEC,
@@ -35,6 +36,7 @@ from recorder.media import (
     strip_raw_suffix,
 )
 from recorder.release_manager import ReleaseManager
+from recorder.sd_capture import SDCapture
 
 stop_requested = False
 state: dict[str, dict] = {}
@@ -144,12 +146,26 @@ def graceful_stop(proc: subprocess.Popen | None, wait_sec: int = 20) -> None:
 def seal_and_detach_active(st: dict) -> str | None:
     with st["lock"]:
         finished = st.get("active_flv")
+        start_ts = st.get("start")
+        sd_cap = st.get("sd_cap")
+        st["sd_cap"] = None
         if finished:
             st["retired"].add(finished)
         st["srt"] = None
         st["jsonl"] = None
         st["start"] = None
         st["active_flv"] = None
+    if sd_cap is not None:
+        try:
+            sd_cap.stop(wait_sec=4.0)
+            if finished and start_ts and sd_cap.start_ts:
+                bp = strip_raw_suffix(finished)
+                if bp:
+                    offset = max(0.0, sd_cap.start_ts - start_ts)
+                    with open(bp + ".sd_meta.json", "w", encoding="utf-8") as mf:
+                        json.dump({"sd_offset": round(offset, 2)}, mf)
+        except Exception:
+            pass
     return finished
 
 
@@ -165,6 +181,7 @@ def collect_pending_bases(u_dir: str) -> list[str]:
         bname = os.path.basename(mp4)
         if (
             not bname.startswith("LIVE_PREVIEW_")
+            and not bname.endswith("_sd.mp4")
             and not is_raw_stream_file(mp4)
             and not mp4.endswith(".part.mp4")
             and os.path.exists(mp4)
@@ -194,6 +211,7 @@ def main() -> None:
                         "dir": p, "srt": None, "jsonl": None, "start": None, "cnt": 0,
                         "last_stats": 0, "last_likes": 0, "last_pk": 0,
                         "lock": threading.Lock(), "active_flv": None, "pre_events": [],
+                        "sd_cap": None,
                         "last_size": 0, "last_growth": 0, "proc": None, "chat_thread": None,
                         "uploaded": set(), "uploading": set(), "retired": set(),
                         "part_count": 0, "stopped": True,
@@ -265,6 +283,7 @@ def main() -> None:
                 "lock": threading.Lock(),
                 "active_flv": None,
                 "pre_events": [],
+                "sd_cap": None,
                 "last_size": 0,
                 "last_growth": time.time(),
                 "proc": None,
@@ -341,9 +360,11 @@ def main() -> None:
                         release_mgr.async_upload_stream(u, prev_bp)
                 base_name = strip_raw_suffix(latest_raw)
                 if base_name:
-                    # Anchor chat start to ~2s before first 512 KB flush for tight 0s sync
                     mtime = os.path.getmtime(latest_raw)
                     est_start = (mtime - 2.0) if (0 <= (now_ts - mtime) <= 20.0) else now_ts
+                    sd_cap = None
+                    if get_free_disk_bytes(OUT_DIR) >= PREVIEW_MIN_FREE_DISK_BYTES:
+                        sd_cap = SDCapture(u, base_name + ".sd_raw", cookie_jar, idc, ms_token)
                     with st["lock"]:
                         st["active_flv"] = latest_raw
                         st["last_size"] = cur_size
@@ -353,10 +374,13 @@ def main() -> None:
                         st["start"] = est_start
                         st["cnt"] = 0
                         st["last_preview_ts"] = now_ts
+                        st["sd_cap"] = sd_cap
                         if not os.path.exists(st["srt"]):
                             with open(st["srt"], "w", encoding="utf-8") as f:
                                 f.write("")
                         flush_pre_events(st)
+                    if sd_cap is not None:
+                        sd_cap.start()
             else:
                 if cur_size > st["last_size"]:
                     st["last_size"] = cur_size
@@ -366,13 +390,11 @@ def main() -> None:
                 idle_sec = now_ts - st["last_growth"]
                 free_disk = get_free_disk_bytes(OUT_DIR)
 
-                # Case A: Stream ended naturally -> upload & keyframe-split if > 1.85 GB (0.00s gap)
                 if not still_open and cur_size > MIN_VIDEO_BYTES and idle_sec > 6:
                     finished_raw = seal_and_detach_active(st)
                     fin_bp = strip_raw_suffix(finished_raw) if finished_raw else None
                     if fin_bp:
                         release_mgr.async_upload_stream(u, fin_bp)
-                # Case B: Emergency safety split ONLY if raw >= 6 GB, disk < 4 GB, or hard 3-min stall
                 elif (
                     cur_size >= MAX_CONTINUOUS_RAW_BYTES
                     or (cur_size > MIN_VIDEO_BYTES and free_disk > 0 and free_disk < MIN_FREE_DISK_BYTES)
@@ -390,7 +412,6 @@ def main() -> None:
                         release_mgr.async_upload_stream(u, fin_bp)
                     if not st["stopped"] and not stop_requested:
                         st["proc"] = spawn_recorder_proc(u, u_dir)
-                # Case C: Live Preview (on-demand OR automatic every 45 min) without interrupting recording
                 elif still_open and cur_size >= PREVIEW_MIN_STREAM_BYTES and not st.get("preview_running"):
                     since_prev = now_ts - st.get("last_preview_ts", now_ts)
                     if manual_snapshot_requested and since_prev >= PREVIEW_COOLDOWN_SEC:
@@ -413,7 +434,7 @@ def main() -> None:
             release_mgr.async_upload_stream(u, bp)
 
     max_sec = get_max_seconds()
-    print(f"[main] Started continuous zero-gap recorder for {users_list} (max {max_sec}s)", flush=True)
+    print(f"[main] Started continuous zero-gap multi-quality recorder for {users_list} (max {max_sec}s)", flush=True)
 
     while (time.time() - start_global) < max_sec and not stop_requested:
         with state_lock:

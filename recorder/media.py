@@ -14,6 +14,7 @@ from recorder.config import (
 )
 
 MIN_VALID_THUMB_BYTES = 20_000
+MIN_VALID_AUDIO_BYTES = 50_000
 RAW_SUFFIXES = ("_flv.mp4", "_hls.ts")
 
 
@@ -152,6 +153,96 @@ def remux_flv_to_mp4(raw_path: str, out_mp4: str, timeout: int = 900) -> bool:
     return False
 
 
+def extract_audio_m4a(mp4_path: str, out_m4a: str, timeout: int = 120) -> bool:
+    """Zero-CPU audio track extraction (-vn -c:a copy) for ultra-low bandwidth listening."""
+    if not mp4_path or not os.path.exists(mp4_path):
+        return False
+    tmp_m4a = f"{out_m4a}.{os.getpid()}.part.m4a"
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", mp4_path,
+        "-vn",
+        "-map", "0:a:0",
+        "-c:a", "copy",
+        "-movflags", "+faststart",
+        "-f", "mp4",
+        tmp_m4a,
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            check=False,
+            timeout=timeout,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if res.returncode == 0 and os.path.exists(tmp_m4a) and os.path.getsize(tmp_m4a) >= MIN_VALID_AUDIO_BYTES:
+            os.replace(tmp_m4a, out_m4a)
+            return True
+    except Exception:
+        pass
+    if os.path.exists(tmp_m4a):
+        try:
+            os.remove(tmp_m4a)
+        except Exception:
+            pass
+    return False
+
+
+def remux_sd_segment(
+    sd_raw_path: str,
+    out_sd_mp4: str,
+    start_sec: float = 0.0,
+    duration_sec: float | None = None,
+    is_full: bool = True,
+    timeout: int = 360,
+) -> bool:
+    """Zero-CPU remux/slice of the secondary SD/LD capture aligned to an Origin segment."""
+    if not sd_raw_path or not os.path.exists(sd_raw_path) or os.path.getsize(sd_raw_path) < MIN_VIDEO_BYTES:
+        return False
+    tmp_mp4 = f"{out_sd_mp4}.{os.getpid()}.part.mp4"
+    seek_args: list[str] = []
+    dur_args: list[str] = []
+    if not is_full:
+        if start_sec > 0.5:
+            seek_args = ["-ss", f"{start_sec:.2f}"]
+        if duration_sec and duration_sec > 5.0:
+            dur_args = ["-t", f"{duration_sec:.2f}"]
+    cmd = [
+        "ffmpeg", "-y",
+        "-fflags", "+genpts",
+        *seek_args,
+        "-i", sd_raw_path,
+        *dur_args,
+        "-map", "0:v:0",
+        "-map", "0:a:0?",
+        "-c", "copy",
+        "-movflags", "+faststart",
+        "-f", "mp4",
+        tmp_mp4,
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            check=False,
+            timeout=timeout,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        meta = ffprobe_info(tmp_mp4)
+        if res.returncode == 0 and meta["ok"] and MIN_VIDEO_BYTES <= meta["size"] <= HARD_ASSET_CAP_BYTES:
+            os.replace(tmp_mp4, out_sd_mp4)
+            return True
+    except Exception:
+        pass
+    if os.path.exists(tmp_mp4):
+        try:
+            os.remove(tmp_mp4)
+        except Exception:
+            pass
+    return False
+
+
 def _run_keyframe_segment_split(raw_path: str, out_dir: str, tmp_stem: str, seg_time: int, timeout: int = 1200) -> list[dict]:
     """Split raw stream into exact keyframe-aligned FastStart MP4 parts (0.00s gap)."""
     csv_path = os.path.join(out_dir, f"{tmp_stem}.{os.getpid()}.segments.csv")
@@ -257,7 +348,6 @@ def remux_and_split_if_needed(raw_path: str, clean_prefix: str) -> list[dict]:
             meta = ffprobe_info(single_mp4)
             if meta["size"] <= HARD_ASSET_CAP_BYTES:
                 return [{"mp4": single_mp4, "start": 0.0, "end": meta["duration"], "duration": meta["duration"]}]
-            # Rare case: remux slightly exceeded cap -> split from clean MP4 below
             raw_path_for_split = single_mp4
             raw_sz_for_split = meta["size"]
         else:
@@ -271,7 +361,6 @@ def remux_and_split_if_needed(raw_path: str, clean_prefix: str) -> list[dict]:
     out_dir = os.path.dirname(clean_prefix)
     tmp_stem = os.path.basename(clean_prefix)
 
-    # Retry with tighter segment_time if any single segment still exceeds GitHub's 2 GiB cap
     n_parts = max(2, math.ceil(raw_sz_for_split / float(TARGET_SEGMENT_BYTES)))
     rows: list[dict] = []
     for attempt in range(3):
@@ -308,7 +397,6 @@ def remux_and_split_if_needed(raw_path: str, clean_prefix: str) -> list[dict]:
     if not rows:
         return []
 
-    # Compute accurate 0-based relative segment boundaries for exact chat slicing
     first_raw_start = rows[0]["raw_start"]
     csv_span = max(0.0, rows[-1]["raw_end"] - first_raw_start)
     sum_dur = sum(r["duration"] for r in rows)

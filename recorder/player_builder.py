@@ -251,30 +251,39 @@ def _thin_chat_rows(rows: list[list], keep_ratio: float) -> list[list]:
 
 
 def encode_playlist_gzip_b64(parts: list[dict], max_b64_bytes: int = MAX_B64_PAYLOAD_BYTES) -> str:
-    """Pack unified playlist with zero Part-0 duplication into Gzip+Base64 matching templates/player.html schema."""
+    """Pack unified playlist with optional SD & Audio tracks into Gzip+Base64 under 600 KB budget."""
     normalized = []
     for idx, pt in enumerate(parts):
         raw_evs = pt.get("events") or []
         tuples = raw_evs if (raw_evs and isinstance(raw_evs[0], list)) else compact_events_to_tuples(raw_evs)
-        normalized.append({
+        entry = {
             "p": idx + 1,
             "v": str(pt.get("video_url") or ""),
             "th": str(pt.get("thumb_url") or ""),
             "e": tuples,
-        })
+        }
+        if pt.get("sd_url"):
+            entry["sd"] = str(pt["sd_url"])
+        if pt.get("audio_url"):
+            entry["au"] = str(pt["audio_url"])
+        normalized.append(entry)
 
     keep_ratio = 1.0
     b64_str = ""
     for _ in range(10):
-        payload = [
-            {
+        payload = []
+        for p in normalized:
+            row = {
                 "p": p["p"],
                 "v": p["v"],
                 "th": p["th"],
                 "e": _thin_chat_rows(p["e"], keep_ratio),
             }
-            for p in normalized
-        ]
+            if "sd" in p:
+                row["sd"] = p["sd"]
+            if "au" in p:
+                row["au"] = p["au"]
+            payload.append(row)
         raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         gz = gzip.compress(raw_json, compresslevel=9)
         b64_str = base64.b64encode(gz).decode("ascii")

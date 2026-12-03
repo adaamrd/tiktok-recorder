@@ -43,7 +43,10 @@ def rebuild_keep_release(keep_tag: str) -> None:
         return
     assets = json.loads(vr.stdout).get("assets") or []
     asset_map = {a["name"]: int(a.get("size") or 0) for a in assets if a.get("name")}
-    mp4_names = sorted([n for n in asset_map if n.endswith(".mp4") and not n.startswith("LIVE_PREVIEW_")])
+    mp4_names = sorted([
+        n for n in asset_map
+        if n.endswith(".mp4") and not n.startswith("LIVE_PREVIEW_") and not n.endswith("_sd.mp4")
+    ])
     if not mp4_names:
         print(f"[rebuild] No MP4 assets in {keep_tag}.", flush=True)
         return
@@ -54,6 +57,8 @@ def rebuild_keep_release(keep_tag: str) -> None:
         for idx, mname in enumerate(mp4_names):
             bname = mname[:-4]
             t_name = bname + "_thumbs.jpg"
+            sd_name = bname + "_sd.mp4"
+            au_name = bname + "_audio.m4a"
             thumb_sz = asset_map.get(t_name, 0)
             has_good_thumb = thumb_sz >= MIN_VALID_THUMB_BYTES
 
@@ -94,6 +99,8 @@ def rebuild_keep_release(keep_tag: str) -> None:
                 "part": idx + 1,
                 "video_url": f"https://github.com/{REPO}/releases/download/{keep_tag}/{mname}",
                 "thumb_url": f"https://github.com/{REPO}/releases/download/{keep_tag}/{t_name}" if has_good_thumb else "",
+                "sd_url": f"https://github.com/{REPO}/releases/download/{keep_tag}/{sd_name}" if sd_name in asset_map else "",
+                "audio_url": f"https://github.com/{REPO}/releases/download/{keep_tag}/{au_name}" if au_name in asset_map else "",
                 "events": evs,
             })
 

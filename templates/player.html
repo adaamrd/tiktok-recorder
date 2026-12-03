@@ -35,6 +35,9 @@ video#vid {
   z-index: 1;
   will-change: transform, top, left;
 }
+#audio-only-banner { position: absolute; top: 36%; left: 50%; transform: translate(-50%, -50%); z-index: 4; display: none; flex-direction: column; align-items: center; gap: 6px; padding: 14px 20px; border-radius: 18px; background: rgba(25,25,25,0.88); border: 1px solid rgba(255,0,80,0.45); pointer-events: none; text-align: center; }
+#audio-only-banner b { font-size: 14px; color: #fde047; }
+#audio-only-banner small { font-size: 11px; color: #ccc; }
 #touch-zone { position: absolute; inset: 0; z-index: 5; touch-action: none; }
 #big-play { position: absolute; top: 48%; left: 50%; transform: translate(-50%, -50%); z-index: 25; background: linear-gradient(135deg, #ff0050, #e60045); color: #fff; border: none; border-radius: 30px; padding: 13px 26px; font-size: 15px; font-weight: bold; cursor: pointer; white-space: nowrap; box-shadow: 0 6px 20px rgba(255,0,80,0.45); }
 #gesture-badge { position: absolute; top: 145px; left: 50%; transform: translateX(-50%); z-index: 35; background: rgba(0,0,0,0.85); color: #fde047; padding: 6px 15px; border-radius: 20px; font-size: 13px; font-weight: bold; display: none; pointer-events: none; border: 1px solid rgba(250,204,21,0.35); }
@@ -163,6 +166,7 @@ body.is-fs #bottom-stack { bottom: max(32px, var(--bar-bottom)); }
 <body>
 <div id="app">
   <video id="vid" src="__FIRST_VIDEO_URL__" preload="auto" playsinline></video>
+  <div id="audio-only-banner"><b>🎧 وضع الصوت فقط (توفير نت)</b><small>الشات يعمل بشكل كامل — بدّل للجودة الأصلية أو SD في أي وقت</small></div>
   <div id="touch-zone"></div>
   <button id="big-play" onclick="handleBigPlay()">▶️ تشغيل البث</button>
   <div id="gesture-badge"></div>
@@ -175,13 +179,14 @@ body.is-fs #bottom-stack { bottom: max(32px, var(--bar-bottom)); }
         <span class="mini-btn" id="likes-count" style="display:none;"></span>
       </div>
       <div class="hud-group">
+        <button class="mini-btn" id="quality-btn" onclick="cycleQuality()" title="تبديل الجودة">🤖 Auto</button>
         <button class="mini-btn" id="cc-btn" onclick="toggleCC()">CC</button>
         <button class="mini-btn" onclick="toggleUI()">👁️</button>
         <button class="mini-btn" onclick="toggleSettings()">⚙️</button>
         <button class="mini-btn" onclick="toggleFull()">⛶</button>
         <a id="download-btn" href="__FIRST_VIDEO_URL__" target="_blank" class="mini-btn" title="تحميل الفيديو">⬇️</a>
         <label for="local-file" class="mini-btn" title="اختيار فيديو من الجهاز">📁</label>
-        <input type="file" id="local-file" accept="video/*">
+        <input type="file" id="local-file" accept="video/*,audio/*">
       </div>
     </div>
     <div id="supporters-bar"></div>
@@ -194,6 +199,14 @@ body.is-fs #bottom-stack { bottom: max(32px, var(--bar-bottom)); }
   </div>
 
   <div id="settings-panel">
+    <div class="set-title">🎞️ جودة التشغيل <span id="res-info" style="color:#cbd5e1;font-weight:normal;"></span></div>
+    <div class="btn-row">
+      <button class="mini-btn active" id="q-auto" onclick="setQuality('auto')">🤖 تلقائي (Auto)</button>
+      <button class="mini-btn" id="q-origin" onclick="setQuality('origin')">💎 أصلية (Origin)</button>
+      <button class="mini-btn" id="q-sd" onclick="setQuality('sd')" style="display:none;">📉 توفير (SD)</button>
+      <button class="mini-btn" id="q-audio" onclick="setQuality('audio')" style="display:none;">🎧 صوت فقط</button>
+    </div>
+
     <div class="set-title">📱 أبعاد وملء شاشة الفيديو (تلقائي وقت القسط و PK)</div>
     <div class="btn-row">
       <button class="mini-btn active" id="fit-auto" onclick="setFit('auto')">🤖 تلقائي ذكي</button>
@@ -263,6 +276,7 @@ let currentPartIdx = 0;
 
 const appEl = document.getElementById('app');
 const vid = document.getElementById('vid');
+const audioBanner = document.getElementById('audio-only-banner');
 const prevVid = document.getElementById('prev-vid');
 const prevSprite = document.getElementById('prev-sprite');
 const seekPreview = document.getElementById('seek-preview');
@@ -272,6 +286,8 @@ const touchZone = document.getElementById('touch-zone');
 const bigPlay = document.getElementById('big-play');
 const hudPlayBtn = document.getElementById('hud-play-btn');
 const barPlayBtn = document.getElementById('play-pause-btn');
+const qualityBtn = document.getElementById('quality-btn');
+const resInfo = document.getElementById('res-info');
 const downloadBtn = document.getElementById('download-btn');
 const resetZoomBtn = document.getElementById('reset-zoom-btn');
 const badge = document.getElementById('gesture-badge');
@@ -300,6 +316,11 @@ var wantPlay = false, retryTimer = null;
 var totalDuration = 3600;
 var lastIdx = 0, lastPrevUpdate = 0;
 var baseSpeed = 1.0;
+var qualityPref = 'auto';
+var activeQuality = 'origin';
+var isLocalBlob = false;
+var stallTimestamps = [];
+var stallWatchTimer = null;
 
 function decodePackedEvents(arr) {
   if (!Array.isArray(arr)) return [];
@@ -332,10 +353,125 @@ async function unpackPlaylist(b64) {
     return {
       part: pt.p || (i + 1),
       video_url: pt.v || '',
+      sd_url: pt.sd || '',
+      audio_url: pt.au || '',
       thumb_url: pt.th || '',
       events: decodePackedEvents(pt.e || [])
     };
   });
+}
+
+function isSlowNetwork() {
+  var conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+  if (!conn) return false;
+  if (conn.saveData) return true;
+  if (conn.effectiveType && (conn.effectiveType === 'slow-2g' || conn.effectiveType === '2g' || conn.effectiveType === '3g')) return true;
+  if (typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 1.8) return true;
+  return false;
+}
+
+function getCurrentPart() {
+  return (PLAYLIST && PLAYLIST[currentPartIdx]) ? PLAYLIST[currentPartIdx] : null;
+}
+
+function getUrlForQuality(item, q) {
+  if (!item) return '';
+  if (q === 'sd' && item.sd_url) return item.sd_url;
+  if (q === 'audio' && item.audio_url) return item.audio_url;
+  return item.video_url || '';
+}
+
+function resolveAutoQuality(item) {
+  if (!item) return 'origin';
+  if (isSlowNetwork() && item.sd_url) return 'sd';
+  return 'origin';
+}
+
+function updateQualityUI() {
+  var item = getCurrentPart();
+  var hasSD = !!(item && item.sd_url);
+  var hasAU = !!(item && item.audio_url);
+  var qSdBtn = document.getElementById('q-sd');
+  var qAuBtn = document.getElementById('q-audio');
+  if (qSdBtn) qSdBtn.style.display = hasSD ? 'inline-flex' : 'none';
+  if (qAuBtn) qAuBtn.style.display = hasAU ? 'inline-flex' : 'none';
+  ['auto', 'origin', 'sd', 'audio'].forEach(function(m) {
+    var b = document.getElementById('q-' + m);
+    if (b) b.classList.toggle('active', qualityPref === m);
+  });
+  var tag = activeQuality === 'sd' ? 'SD' : (activeQuality === 'audio' ? '🎧' : 'HD');
+  qualityBtn.textContent = (qualityPref === 'auto' ? '🤖 ' : '') + tag;
+  audioBanner.style.display = (activeQuality === 'audio' && !isLocalBlob) ? 'flex' : 'none';
+}
+
+function switchQualitySource(targetQ, reasonMsg) {
+  var item = getCurrentPart();
+  if (!item || isLocalBlob) return;
+  if (targetQ === 'sd' && !item.sd_url) targetQ = 'origin';
+  if (targetQ === 'audio' && !item.audio_url) targetQ = item.sd_url ? 'sd' : 'origin';
+  var newUrl = getUrlForQuality(item, targetQ);
+  if (!newUrl) return;
+  activeQuality = targetQ;
+  updateQualityUI();
+  downloadBtn.href = newUrl;
+  if (vid.src === newUrl) {
+    if (reasonMsg) showBadge(reasonMsg, 1500);
+    return;
+  }
+  var resumeTime = vid.currentTime || 0;
+  var wasPlaying = !vid.paused || wantPlay;
+  var curRate = baseSpeed || 1.0;
+  stallTimestamps = [];
+  vid.src = newUrl;
+  vid.load();
+  var onMeta = function() {
+    vid.removeEventListener('loadedmetadata', onMeta);
+    if (resumeTime > 0.5 && vid.duration && isFinite(vid.duration)) {
+      try { vid.currentTime = Math.min(Math.max(0, vid.duration - 1), resumeTime); } catch(e){}
+    }
+    vid.playbackRate = curRate;
+    if (wasPlaying) vid.play().catch(function(){});
+  };
+  vid.addEventListener('loadedmetadata', onMeta);
+  if (reasonMsg) showBadge(reasonMsg, 1800);
+}
+
+function setQuality(mode) {
+  qualityPref = mode;
+  stallTimestamps = [];
+  var item = getCurrentPart();
+  if (!item || isLocalBlob) { updateQualityUI(); return; }
+  if (mode === 'auto') {
+    var picked = resolveAutoQuality(item);
+    switchQualitySource(picked, '🤖 تلقائي: ' + (picked === 'sd' ? 'توفير (SD)' : 'أصلية (Origin)'));
+  } else if (mode === 'origin') {
+    switchQualitySource('origin', '💎 جودة أصلية (Origin)');
+  } else if (mode === 'sd') {
+    switchQualitySource('sd', '📉 جودة توفير نت (SD)');
+  } else if (mode === 'audio') {
+    switchQualitySource('audio', '🎧 وضع الصوت فقط');
+  }
+  wakeHUD();
+}
+
+function cycleQuality() {
+  var item = getCurrentPart();
+  var modes = ['auto', 'origin'];
+  if (item && item.sd_url) modes.push('sd');
+  if (item && item.audio_url) modes.push('audio');
+  var next = modes[(modes.indexOf(qualityPref) + 1) % modes.length];
+  setQuality(next);
+}
+
+function tryAutoDowngrade() {
+  if (qualityPref !== 'auto' || isLocalBlob || vid.paused) return;
+  var item = getCurrentPart();
+  if (!item) return;
+  if (activeQuality === 'origin' && item.sd_url) {
+    switchQualitySource('sd', '📶 النت بطيء — تم التبديل تلقائياً إلى SD');
+  } else if (activeQuality !== 'audio' && item.audio_url) {
+    switchQualitySource('audio', '📶 النت ضعيف جداً — تم التبديل إلى صوت فقط');
+  }
 }
 
 function applyThumbUrl(u) {
@@ -352,10 +488,16 @@ applyThumbUrl(THUMB_URL);
 
 function switchPlaylistPart(idx, autoPlay) {
   if (!PLAYLIST || idx < 0 || idx >= PLAYLIST.length) return;
+  isLocalBlob = false;
   currentPartIdx = idx;
   var item = PLAYLIST[idx];
-  if (vid.src !== item.video_url) vid.src = item.video_url;
-  downloadBtn.href = item.video_url || '#';
+  var targetQ = qualityPref === 'auto' ? resolveAutoQuality(item) : qualityPref;
+  if (targetQ === 'sd' && !item.sd_url) targetQ = 'origin';
+  if (targetQ === 'audio' && !item.audio_url) targetQ = 'origin';
+  activeQuality = targetQ;
+  var chosenUrl = getUrlForQuality(item, targetQ);
+  if (vid.src !== chosenUrl) vid.src = chosenUrl;
+  downloadBtn.href = chosenUrl || '#';
   applyThumbUrl(item.thumb_url || '');
   EVENTS = item.events || [];
   totalDuration = EVENTS.length > 0 ? Math.max(60, EVENTS[EVENTS.length - 1].t + 15) : 3600;
@@ -364,6 +506,8 @@ function switchPlaylistPart(idx, autoPlay) {
   chatBox.innerHTML = '';
   pkBar.style.display = 'none';
   lastIdx = 0;
+  stallTimestamps = [];
+  updateQualityUI();
   renderMarkers();
   renderPartsBar();
   if (PLAYLIST.length > 1) showBadge('🎬 الجزء ' + (idx + 1) + ' من ' + PLAYLIST.length, 1600);
@@ -408,6 +552,11 @@ function renderMarkers() {
 }
 
 function autoAdjustAspect() {
+  if (vid.videoWidth && vid.videoHeight) {
+    resInfo.textContent = '(' + vid.videoWidth + '×' + vid.videoHeight + ')';
+  } else if (activeQuality === 'audio') {
+    resInfo.textContent = '(صوت فقط)';
+  }
   if (currentFit !== 'auto') return;
   var vw = vid.videoWidth, vh = vid.videoHeight;
   if (!vw || !vh) return;
@@ -472,10 +621,26 @@ function handleBigPlay() {
   }
 }
 
-vid.addEventListener('waiting', function() { showBadge('⏳ جاري التحميل...', 2500); });
+vid.addEventListener('waiting', function() {
+  showBadge('⏳ جاري التحميل...', 2500);
+  if (qualityPref === 'auto' && !vid.paused && vid.currentTime > 2) {
+    var now = Date.now();
+    stallTimestamps.push(now);
+    stallTimestamps = stallTimestamps.filter(function(ts) { return now - ts < 25000; });
+    if (stallTimestamps.length >= 2) {
+      tryAutoDowngrade();
+      return;
+    }
+    if (stallWatchTimer) clearTimeout(stallWatchTimer);
+    stallWatchTimer = setTimeout(function() {
+      if (!vid.paused && vid.readyState < 3) tryAutoDowngrade();
+    }, 5200);
+  }
+});
 vid.addEventListener('playing', function() {
   wantPlay = false;
   if (retryTimer) { clearInterval(retryTimer); retryTimer = null; }
+  if (stallWatchTimer) { clearTimeout(stallWatchTimer); stallWatchTimer = null; }
   bigPlay.style.display = 'none';
   badge.style.display = 'none';
   hudPlayBtn.textContent = '⏸️';
@@ -599,6 +764,8 @@ function showBadge(txt, ms) {
 
 document.getElementById('local-file').addEventListener('change', function(e) {
   if (e.target.files && e.target.files[0]) {
+    isLocalBlob = true;
+    audioBanner.style.display = 'none';
     var blobUrl = URL.createObjectURL(e.target.files[0]);
     vid.src = blobUrl;
     prevVid.src = blobUrl;
@@ -614,6 +781,7 @@ function togglePlay() {
   wakeHUD();
 }
 vid.addEventListener('pause', function() {
+  if (stallWatchTimer) { clearTimeout(stallWatchTimer); stallWatchTimer = null; }
   hudPlayBtn.textContent = '▶️';
   barPlayBtn.textContent = '▶️';
   bigPlay.textContent = '▶️ تشغيل البث';
@@ -872,12 +1040,21 @@ vid.addEventListener('timeupdate', function() {
 unpackPlaylist(PLAYLIST_GZIP_B64).then(function(pl) {
   PLAYLIST = pl || [];
   if (PLAYLIST.length > 0) {
-    EVENTS = PLAYLIST[0].events || [];
-    applyThumbUrl(PLAYLIST[0].thumb_url || THUMB_URL);
+    var p0 = PLAYLIST[0];
+    EVENTS = p0.events || [];
+    applyThumbUrl(p0.thumb_url || THUMB_URL);
     if (!vid.duration || !isFinite(vid.duration)) {
       totalDuration = EVENTS.length > 0 ? Math.max(60, EVENTS[EVENTS.length - 1].t + 15) : 3600;
       seek.max = totalDuration;
     }
+    if (isSlowNetwork() && p0.sd_url) {
+      activeQuality = 'sd';
+      vid.src = p0.sd_url;
+      downloadBtn.href = p0.sd_url;
+    } else {
+      activeQuality = 'origin';
+    }
+    updateQualityUI();
     renderPartsBar();
     renderMarkers();
   }

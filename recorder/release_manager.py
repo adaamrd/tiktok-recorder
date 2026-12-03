@@ -19,12 +19,14 @@ from recorder.config import (
     iraq_now_str,
 )
 from recorder.media import (
+    extract_audio_m4a,
     ffprobe_info,
     find_raw_file,
     generate_sprite_sheet,
     get_free_disk_bytes,
     remux_and_split_if_needed,
     remux_preview_snapshot,
+    remux_sd_segment,
     strict_verify_mp4,
     strip_raw_suffix,
 )
@@ -40,6 +42,8 @@ from recorder.player_builder import (
 PREVIEW_ASSET_NAMES = (
     "LIVE_PREVIEW_A.mp4",
     "LIVE_PREVIEW_B.mp4",
+    "LIVE_PREVIEW_A_audio.m4a",
+    "LIVE_PREVIEW_B_audio.m4a",
     "LIVE_PREVIEW_A_thumbs.jpg",
     "LIVE_PREVIEW_B_thumbs.jpg",
     "LIVE_PREVIEW_Player.html",
@@ -64,6 +68,26 @@ def _read_guest_meta(u_dir: str) -> str | None:
             return (json.load(f) or {}).get("guest_of") or None
     except Exception:
         return None
+
+
+def _read_sd_offset(base_prefix: str) -> float:
+    meta_p = base_prefix + ".sd_meta.json"
+    if not os.path.exists(meta_p):
+        return 0.0
+    try:
+        with open(meta_p, "r", encoding="utf-8") as f:
+            return max(0.0, float((json.load(f) or {}).get("sd_offset") or 0.0))
+    except Exception:
+        return 0.0
+
+
+def _is_primary_mp4_name(name: str) -> bool:
+    return (
+        bool(name)
+        and name.endswith(".mp4")
+        and not name.startswith("LIVE_PREVIEW_")
+        and not name.endswith("_sd.mp4")
+    )
 
 
 def verify_remote_asset(tag: str, asset_name: str, expected_local_size: int) -> bool:
@@ -179,7 +203,7 @@ class ReleaseManager:
         mode_line = (
             "- 🔴 **الحالة:** البث ما زال يُسجّل — استخدم `LIVE_PREVIEW_Player.html` للمعاينة الفورية بدون تقطيع\n"
             if is_preview
-            else "- 🛡️ **بوابة فحص الفيديو (ffprobe ≥90% مدة / ≥70% حجم + قص صفري على Keyframe):** تم الاجتياز\n"
+            else "- 🛡️ **بوابة الفحص والجودة (ffprobe + قص صفري على Keyframe + جودات Origin/SD/Audio):** تم الاجتياز\n"
         )
         notes_str = (
             f"بث الحساب: `{u}` | توقيت العراق (UTC+3): `{now_iq}`\n"
@@ -242,7 +266,7 @@ class ReleaseManager:
         u_dir: str,
         local_parts: dict[str, dict],
     ) -> list[dict]:
-        """Build unified playlist of all real stream_*.mp4 assets (excluding LIVE_PREVIEW_*)."""
+        """Build unified playlist of all primary stream_*.mp4 assets with optional SD & Audio tracks."""
         assets = []
         try:
             vr = subprocess.run(
@@ -258,7 +282,7 @@ class ReleaseManager:
 
         asset_names = {a.get("name", "") for a in assets}
         mp4_names = sorted(
-            {n for n in asset_names if n.endswith(".mp4") and not n.startswith("LIVE_PREVIEW_")}
+            {n for n in asset_names if _is_primary_mp4_name(n)}
             | set(local_parts.keys())
         )
 
@@ -272,12 +296,18 @@ class ReleaseManager:
                 bname = mname[:-4]
                 v_url = f"https://github.com/{REPO}/releases/download/{tag}/{mname}"
                 t_name = bname + "_thumbs.jpg"
+                sd_name = bname + "_sd.mp4"
+                au_name = bname + "_audio.m4a"
                 if mname in local_parts:
                     lp = local_parts[mname]
                     has_thumb = bool(lp.get("has_thumb")) or (t_name in asset_names)
+                    has_sd = bool(lp.get("has_sd")) or (sd_name in asset_names)
+                    has_au = bool(lp.get("has_audio")) or (au_name in asset_names)
                     evs = lp.get("events") or []
                 else:
                     has_thumb = t_name in asset_names
+                    has_sd = sd_name in asset_names
+                    has_au = au_name in asset_names
                     jl_name = bname + ".jsonl"
                     j_name = bname + ".json"
                     s_name = bname + ".srt"
@@ -295,7 +325,16 @@ class ReleaseManager:
                         srt_path=os.path.join(pl_dir, s_name),
                     )
                 t_url = f"https://github.com/{REPO}/releases/download/{tag}/{t_name}" if has_thumb else ""
-                parts.append({"part": idx + 1, "video_url": v_url, "thumb_url": t_url, "events": evs})
+                sd_url = f"https://github.com/{REPO}/releases/download/{tag}/{sd_name}" if has_sd else ""
+                au_url = f"https://github.com/{REPO}/releases/download/{tag}/{au_name}" if has_au else ""
+                parts.append({
+                    "part": idx + 1,
+                    "video_url": v_url,
+                    "thumb_url": t_url,
+                    "sd_url": sd_url,
+                    "audio_url": au_url,
+                    "events": evs,
+                })
         finally:
             shutil.rmtree(pl_dir, ignore_errors=True)
         return parts
@@ -318,8 +357,10 @@ class ReleaseManager:
         work_dir = tempfile.mkdtemp(prefix=f"preview_{u}_")
         try:
             mp4_name = f"LIVE_PREVIEW_{slot}.mp4"
+            au_name = f"LIVE_PREVIEW_{slot}_audio.m4a"
             thumb_name = f"LIVE_PREVIEW_{slot}_thumbs.jpg"
             mp4_out = os.path.join(work_dir, mp4_name)
+            au_out = os.path.join(work_dir, au_name)
             thumb_out = os.path.join(work_dir, thumb_name)
             html_out = os.path.join(work_dir, "LIVE_PREVIEW_Player.html")
 
@@ -327,7 +368,6 @@ class ReleaseManager:
             if not ok_remux:
                 return False
 
-            # Snapshot chat files safely
             jl_copy = os.path.join(work_dir, "chat.jsonl")
             srt_copy = os.path.join(work_dir, "chat.srt")
             if jsonl_src and os.path.exists(jsonl_src):
@@ -345,6 +385,7 @@ class ReleaseManager:
                 events = slice_events_for_segment(events, chat_offset, None, is_last=True)
 
             has_thumb = generate_sprite_sheet(mp4_out, thumb_out, timeout=75)
+            has_au = extract_audio_m4a(mp4_out, au_out, timeout=60)
 
             with self.upload_lock:
                 tag = self.get_or_reuse_session_tag(u)
@@ -353,14 +394,20 @@ class ReleaseManager:
                     return False
                 self.session_tags[u] = (tag, time.time())
 
-                v_url = f"https://github.com/{REPO}/releases/download/{tag}/{mp4_name}"
-                t_url = f"https://github.com/{REPO}/releases/download/{tag}/{thumb_name}" if has_thumb else ""
-                build_html([{"part": 1, "video_url": v_url, "thumb_url": t_url, "events": events}], html_out)
-
                 if not upload_asset_with_retry(tag, mp4_out, verify_size=True, retries=2):
                     return False
                 if has_thumb:
-                    upload_asset_with_retry(tag, thumb_out, verify_size=False, retries=2)
+                    has_thumb = upload_asset_with_retry(tag, thumb_out, verify_size=False, retries=2)
+                if has_au:
+                    has_au = upload_asset_with_retry(tag, au_out, verify_size=False, retries=2)
+
+                v_url = f"https://github.com/{REPO}/releases/download/{tag}/{mp4_name}"
+                t_url = f"https://github.com/{REPO}/releases/download/{tag}/{thumb_name}" if has_thumb else ""
+                au_url = f"https://github.com/{REPO}/releases/download/{tag}/{au_name}" if has_au else ""
+                build_html(
+                    [{"part": 1, "video_url": v_url, "thumb_url": t_url, "audio_url": au_url, "events": events}],
+                    html_out,
+                )
                 upload_asset_with_retry(tag, html_out, verify_size=True, retries=2)
 
             with self.state_lock:
@@ -426,7 +473,7 @@ class ReleaseManager:
                 with self.state_lock:
                     if u in self.state:
                         self.state[u]["uploaded"].add(base_p)
-                for p in (salvage_path, raw_path, base_p + ".jsonl", base_p + ".json", base_p + ".srt", base_p + ".ass"):
+                for p in (salvage_path, raw_path, base_p + ".jsonl", base_p + ".json", base_p + ".srt", base_p + ".ass", base_p + ".sd_raw", base_p + ".sd_meta.json"):
                     if p and os.path.exists(p):
                         try:
                             os.remove(p)
@@ -451,6 +498,10 @@ class ReleaseManager:
 
         raw_file = find_raw_file(base_prefix)
         mp4_orig = base_prefix + ".mp4"
+        sd_raw = base_prefix + ".sd_raw"
+        sd_meta = base_prefix + ".sd_meta.json"
+        sd_offset = _read_sd_offset(base_prefix)
+        has_sd_raw = os.path.exists(sd_raw) and os.path.getsize(sd_raw) >= MIN_VIDEO_BYTES
         segments: list[dict] = []
 
         if raw_file and os.path.exists(raw_file):
@@ -474,7 +525,6 @@ class ReleaseManager:
         else:
             return False
 
-        # Merge full stream events from base/clean sidecars before slicing per keyframe segment
         all_events = load_and_merge_events(
             jsonl_path=base_prefix + ".jsonl" if os.path.exists(base_prefix + ".jsonl") else clean_prefix + ".jsonl",
             json_path=base_prefix + ".json" if os.path.exists(base_prefix + ".json") else clean_prefix + ".json",
@@ -489,7 +539,7 @@ class ReleaseManager:
         self.session_tags[u] = (tag, time.time())
 
         local_parts: dict[str, dict] = {}
-        files_to_cleanup: set[str] = set()
+        files_to_cleanup: set[str] = {sd_raw, sd_meta}
         if raw_file:
             files_to_cleanup.add(raw_file)
         for ext in (".jsonl", ".json", ".srt", ".ass", ".mp4"):
@@ -505,7 +555,9 @@ class ReleaseManager:
             seg_srt = seg_base + ".srt"
             seg_ass = seg_base + ".ass"
             seg_thumb = seg_base + "_thumbs.jpg"
-            files_to_cleanup.update((seg_mp4, seg_jsonl, seg_srt, seg_ass, seg_thumb))
+            seg_sd = seg_base + "_sd.mp4"
+            seg_audio = seg_base + "_audio.m4a"
+            files_to_cleanup.update((seg_mp4, seg_jsonl, seg_srt, seg_ass, seg_thumb, seg_sd, seg_audio))
 
             seg_events = (
                 all_events
@@ -518,7 +570,17 @@ class ReleaseManager:
                 write_ass(seg_events, seg_ass)
 
             has_thumb = generate_sprite_sheet(seg_mp4, seg_thumb)
-            local_parts[seg_mp4_name] = {"events": seg_events, "has_thumb": has_thumb}
+            has_audio = extract_audio_m4a(seg_mp4, seg_audio)
+            has_sd = False
+            if has_sd_raw:
+                sd_start = max(0.0, seg["start"] - sd_offset)
+                has_sd = remux_sd_segment(
+                    sd_raw,
+                    seg_sd,
+                    start_sec=sd_start,
+                    duration_sec=seg["duration"],
+                    is_full=(total_segs == 1),
+                )
 
             local_mp4_sz = os.path.getsize(seg_mp4)
             mp4_ok = verify_remote_asset(tag, seg_mp4_name, local_mp4_sz)
@@ -532,6 +594,21 @@ class ReleaseManager:
                     if not upload_asset_with_retry(tag, side_f, verify_size=True, retries=3):
                         return False
 
+            # Optional alternate qualities (SD + Audio): upload best-effort without ever blocking Origin
+            sd_uploaded = False
+            if has_sd and os.path.exists(seg_sd):
+                sd_uploaded = upload_asset_with_retry(tag, seg_sd, verify_size=True, retries=2)
+            au_uploaded = False
+            if has_audio and os.path.exists(seg_audio):
+                au_uploaded = upload_asset_with_retry(tag, seg_audio, verify_size=True, retries=2)
+
+            local_parts[seg_mp4_name] = {
+                "events": seg_events,
+                "has_thumb": has_thumb,
+                "has_sd": sd_uploaded,
+                "has_audio": au_uploaded,
+            }
+
         html_path = os.path.join(u_dir, "TikTok_Player.html")
         files_to_cleanup.add(html_path)
         playlist = self._build_unified_playlist(tag, u_dir, local_parts)
@@ -539,7 +616,6 @@ class ReleaseManager:
         if not upload_asset_with_retry(tag, html_path, verify_size=True, retries=3):
             return False
 
-        # Final upload verified >=98% -> remove temporary LIVE_PREVIEW assets from Release
         cleanup_preview_assets_remote(tag)
 
         with self.state_lock:
