@@ -216,6 +216,9 @@ class GuestHunter:
             room_id = str(live_room.get("roomId") or (data.get("user") or {}).get("roomId") or "").strip()
             if status != 2 or not room_id or room_id == "0":
                 return True, None
+            matched_live = self._matches_target(live_room)
+            if matched_live:
+                return True, matched_live
             room_data = self._fetch_room_info(sess, room_id)
             if not room_data:
                 return False, None
