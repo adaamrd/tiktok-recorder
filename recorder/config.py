@@ -9,10 +9,25 @@ ICONS = {"f_oody7": "🟣"}
 REPO = os.environ.get("REPO") or os.environ.get("GH_REPO") or "adaamrd/tiktok-recorder"
 OUT_DIR = os.path.abspath("recordings")
 
-SPLIT_SIZE_BYTES = 1_850_000_000  # ~1.85 GB (safely below GitHub's 2 GB asset limit)
+# Upload per-file limit (safely below GitHub's 2 GiB = 2,147,483,648 bytes cap)
+SPLIT_SIZE_BYTES = 1_850_000_000
+TARGET_SEGMENT_BYTES = 1_650_000_000
+HARD_ASSET_CAP_BYTES = 1_980_000_000
+
+# Continuous recording ceilings (only emergency-split while live if raw grows huge or disk is low)
+MAX_CONTINUOUS_RAW_BYTES = 6_000_000_000
+MIN_FREE_DISK_BYTES = 4_000_000_000
+
+# Live Preview (Auto every 45 min + On-Demand via snapshot_now.yml) with A/B slot rotation
+PREVIEW_INTERVAL_SEC = 45 * 60
+PREVIEW_COOLDOWN_SEC = 90
+PREVIEW_MIN_STREAM_BYTES = 5_000_000
+PREVIEW_MIN_FREE_DISK_BYTES = 5_000_000_000
+SNAPSHOT_POLL_INTERVAL_SEC = 30
+
 MIN_VIDEO_BYTES = 500_000
 STALL_TIMEOUT_SEC = 180
-SESSION_WINDOW_SEC = 8 * 3600     # 8-hour single-Release unification window
+SESSION_WINDOW_SEC = 8 * 3600
 MAX_CONCURRENT_GUESTS = 6
 REMOTE_VERIFY_RATIO = 0.98
 
@@ -53,7 +68,10 @@ def parse_cookie_secret(raw: str) -> dict[str, str]:
             if isinstance(data, list):
                 for item in data:
                     if isinstance(item, dict) and "name" in item and "value" in item:
-                        jar[str(item["name"]).strip()] = str(item["value"]).strip()
+                        k = str(item["name"]).strip()
+                        v = str(item["value"]).strip()
+                        if k and v and (k not in jar or len(v) >= len(jar[k])):
+                            jar[k] = v
             elif isinstance(data, dict):
                 for k, v in data.items():
                     jar[str(k).strip()] = str(v).strip()
@@ -88,7 +106,7 @@ def parse_cookie_secret(raw: str) -> dict[str, str]:
 def get_cookie_bundle() -> tuple[dict[str, str], str, str, str]:
     jar = parse_cookie_secret(os.environ.get("TIKTOK_COOKIES", ""))
     sid = jar.get("sessionid_ss") or jar.get("sessionid") or jar.get("sid_tt") or ""
-    idc = jar.get("tt-target-idc") or "alisg"
+    idc = jar.get("tt-target-idc") or jar.get("store-idc") or "alisg"
     ms_token = jar.get("msToken") or jar.get("mstoken") or ""
     return jar, sid, idc, ms_token
 
@@ -112,7 +130,6 @@ def _resolve_known_circle_path(path: str | None = None) -> str | None:
         candidates.append(path)
     pkg_dir = os.path.dirname(os.path.abspath(__file__))
     candidates.append(os.path.join(pkg_dir, "known_circle.json"))
-    candidates.append(os.path.abspath("known_circle.json"))
     for p in candidates:
         if p and os.path.exists(p):
             return p

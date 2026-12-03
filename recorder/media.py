@@ -1,11 +1,27 @@
+import csv
 import json
+import math
 import os
+import shutil
 import subprocess
 
-from recorder.config import MIN_VIDEO_BYTES
+from recorder.config import (
+    HARD_ASSET_CAP_BYTES,
+    MIN_VIDEO_BYTES,
+    PREVIEW_MIN_STREAM_BYTES,
+    SPLIT_SIZE_BYTES,
+    TARGET_SEGMENT_BYTES,
+)
 
 MIN_VALID_THUMB_BYTES = 20_000
 RAW_SUFFIXES = ("_flv.mp4", "_hls.ts")
+
+
+def get_free_disk_bytes(path: str = ".") -> int:
+    try:
+        return shutil.disk_usage(path).free
+    except Exception:
+        return 0
 
 
 def is_raw_stream_file(path: str) -> bool:
@@ -134,6 +150,261 @@ def remux_flv_to_mp4(raw_path: str, out_mp4: str, timeout: int = 900) -> bool:
         except Exception:
             pass
     return False
+
+
+def _run_keyframe_segment_split(raw_path: str, out_dir: str, tmp_stem: str, seg_time: int, timeout: int = 1200) -> list[dict]:
+    """Split raw stream into exact keyframe-aligned FastStart MP4 parts (0.00s gap)."""
+    csv_path = os.path.join(out_dir, f"{tmp_stem}.{os.getpid()}.segments.csv")
+    seg_pattern = os.path.join(out_dir, f"{tmp_stem}_p%02d.{os.getpid()}.part.mp4")
+    cmd = [
+        "ffmpeg", "-y",
+        "-fflags", "+genpts",
+        "-i", raw_path,
+        "-map", "0:v:0",
+        "-map", "0:a:0?",
+        "-c", "copy",
+        "-f", "segment",
+        "-segment_time", str(max(60, int(seg_time))),
+        "-segment_start_number", "1",
+        "-segment_format", "mp4",
+        "-segment_format_options", "movflags=+faststart",
+        "-reset_timestamps", "1",
+        "-segment_list", csv_path,
+        "-segment_list_type", "csv",
+        seg_pattern,
+    ]
+    created: list[str] = []
+    try:
+        res = subprocess.run(
+            cmd,
+            check=False,
+            timeout=timeout,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if res.returncode != 0 or not os.path.exists(csv_path):
+            err_tail = (res.stderr or "").strip().splitlines()[-3:]
+            print(f"[media] Segment split failed (rc={res.returncode}): {' | '.join(err_tail)}", flush=True)
+            return []
+        rows: list[dict] = []
+        with open(csv_path, "r", encoding="utf-8", errors="ignore") as cf:
+            for line in csv.reader(cf):
+                if len(line) < 3:
+                    continue
+                fname = line[0].strip()
+                fpath = fname if os.path.isabs(fname) else os.path.join(out_dir, os.path.basename(fname))
+                if not os.path.exists(fpath):
+                    continue
+                created.append(fpath)
+                meta = ffprobe_info(fpath)
+                if not meta["ok"] or meta["size"] < MIN_VIDEO_BYTES:
+                    continue
+                try:
+                    st_s = float(line[1])
+                    en_s = float(line[2])
+                except Exception:
+                    st_s, en_s = 0.0, meta["duration"]
+                rows.append({
+                    "tmp_mp4": fpath,
+                    "raw_start": st_s,
+                    "raw_end": en_s,
+                    "duration": meta["duration"],
+                    "size": meta["size"],
+                })
+        return rows
+    except Exception as exc:
+        print(f"[media] Segment split exception: {exc}", flush=True)
+        for p in created:
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+        return []
+    finally:
+        if os.path.exists(csv_path):
+            try:
+                os.remove(csv_path)
+            except Exception:
+                pass
+
+
+def _cleanup_seg_temps(rows: list[dict]) -> None:
+    for r in rows:
+        p = r.get("tmp_mp4")
+        if p and os.path.exists(p):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+
+
+def remux_and_split_if_needed(raw_path: str, clean_prefix: str) -> list[dict]:
+    """
+    Convert raw FLV/TS into one verified FastStart MP4 if <= 1.85 GB,
+    or exact keyframe-split FastStart MP4 parts (0.00s gap) if > 1.85 GB.
+    Returns list of {'mp4': str, 'start': float, 'end': float, 'duration': float}.
+    """
+    if not raw_path or not os.path.exists(raw_path):
+        return []
+    raw_sz = os.path.getsize(raw_path)
+    if raw_sz < MIN_VIDEO_BYTES:
+        return []
+
+    single_mp4 = clean_prefix + ".mp4"
+    if raw_sz <= SPLIT_SIZE_BYTES:
+        if remux_flv_to_mp4(raw_path, single_mp4):
+            meta = ffprobe_info(single_mp4)
+            if meta["size"] <= HARD_ASSET_CAP_BYTES:
+                return [{"mp4": single_mp4, "start": 0.0, "end": meta["duration"], "duration": meta["duration"]}]
+            # Rare case: remux slightly exceeded cap -> split from clean MP4 below
+            raw_path_for_split = single_mp4
+            raw_sz_for_split = meta["size"]
+        else:
+            return []
+    else:
+        raw_path_for_split = raw_path
+        raw_sz_for_split = raw_sz
+
+    raw_meta = ffprobe_info(raw_path_for_split)
+    raw_dur = raw_meta.get("duration", 0.0)
+    out_dir = os.path.dirname(clean_prefix)
+    tmp_stem = os.path.basename(clean_prefix)
+
+    # Retry with tighter segment_time if any single segment still exceeds GitHub's 2 GiB cap
+    n_parts = max(2, math.ceil(raw_sz_for_split / float(TARGET_SEGMENT_BYTES)))
+    rows: list[dict] = []
+    for attempt in range(3):
+        est_dur = raw_dur if raw_dur >= 60.0 else (n_parts * 3600.0)
+        seg_time = max(120, int(math.ceil(est_dur / float(n_parts))))
+        rows = _run_keyframe_segment_split(raw_path_for_split, out_dir, f"{tmp_stem}_a{attempt}", seg_time)
+        if not rows:
+            break
+        tot_sz = sum(r["size"] for r in rows)
+        tot_dur = sum(r["duration"] for r in rows)
+        max_seg_sz = max(r["size"] for r in rows)
+        size_ok = tot_sz >= int(raw_sz_for_split * 0.70)
+        dur_ok = (raw_dur < 5.0) or (tot_dur >= raw_dur * 0.90)
+        if size_ok and dur_ok and max_seg_sz <= HARD_ASSET_CAP_BYTES:
+            break
+        print(
+            f"[media] Split attempt {attempt + 1} check: parts={len(rows)} max_mb={max_seg_sz/1e6:.1f} "
+            f"size_ok={size_ok} dur_ok={dur_ok}",
+            flush=True,
+        )
+        _cleanup_seg_temps(rows)
+        rows = []
+        if max_seg_sz > HARD_ASSET_CAP_BYTES:
+            n_parts += 1
+        else:
+            break
+
+    if raw_path_for_split == single_mp4 and os.path.exists(single_mp4):
+        try:
+            os.remove(single_mp4)
+        except Exception:
+            pass
+
+    if not rows:
+        return []
+
+    # Compute accurate 0-based relative segment boundaries for exact chat slicing
+    first_raw_start = rows[0]["raw_start"]
+    csv_span = max(0.0, rows[-1]["raw_end"] - first_raw_start)
+    sum_dur = sum(r["duration"] for r in rows)
+    use_csv_times = csv_span > 0 and abs(csv_span - sum_dur) <= max(30.0, sum_dur * 0.20)
+
+    results: list[dict] = []
+    cum = 0.0
+    for idx, r in enumerate(rows, start=1):
+        final_mp4 = f"{clean_prefix}_p{idx:02d}.mp4" if len(rows) > 1 else single_mp4
+        os.replace(r["tmp_mp4"], final_mp4)
+        if use_csv_times:
+            rel_start = max(0.0, r["raw_start"] - first_raw_start)
+            rel_end = max(rel_start + 1.0, r["raw_end"] - first_raw_start)
+        else:
+            rel_start = cum
+            rel_end = cum + r["duration"]
+            cum = rel_end
+        results.append({
+            "mp4": final_mp4,
+            "start": rel_start,
+            "end": rel_end,
+            "duration": r["duration"],
+        })
+    print(f"[media] Zero-gap keyframe split succeeded: {len(results)} parts from {raw_sz/1e6:.1f} MB", flush=True)
+    return results
+
+
+def remux_preview_snapshot(active_raw: str, work_dir: str, out_mp4: str, timeout: int = 300) -> tuple[bool, float]:
+    """
+    Freeze-copy exact current bytes of a live raw stream and remux to FastStart MP4.
+    Never locks or interrupts the active recorder. Returns (ok, chat_start_offset_sec).
+    """
+    if not active_raw or not os.path.exists(active_raw):
+        return False, 0.0
+    snap_bytes = os.path.getsize(active_raw)
+    if snap_bytes < PREVIEW_MIN_STREAM_BYTES:
+        return False, 0.0
+
+    suffix = "_hls.ts" if active_raw.endswith("_hls.ts") else "_flv.mp4"
+    tmp_raw = os.path.join(work_dir, f"snap_raw{suffix}")
+    tmp_mp4 = os.path.join(work_dir, "snap_out.part.mp4")
+    chat_offset = 0.0
+    try:
+        remaining = snap_bytes
+        with open(active_raw, "rb") as src, open(tmp_raw, "wb") as dst:
+            while remaining > 0:
+                chunk = src.read(min(4 * 1024 * 1024, remaining))
+                if not chunk:
+                    break
+                dst.write(chunk)
+                remaining -= len(chunk)
+
+        input_seek: list[str] = []
+        if snap_bytes > 1_800_000_000:
+            meta_raw = ffprobe_info(tmp_raw)
+            dur_raw = meta_raw.get("duration", 0.0)
+            if dur_raw > 600.0:
+                keep_dur = max(600.0, dur_raw * (1_650_000_000.0 / float(snap_bytes)))
+                chat_offset = max(0.0, dur_raw - keep_dur)
+                input_seek = ["-ss", f"{chat_offset:.2f}"]
+
+        cmd = [
+            "ffmpeg", "-y",
+            "-fflags", "+genpts",
+            *input_seek,
+            "-i", tmp_raw,
+            "-map", "0:v:0",
+            "-map", "0:a:0?",
+            "-c", "copy",
+            "-movflags", "+faststart",
+            "-f", "mp4",
+            tmp_mp4,
+        ]
+        res = subprocess.run(
+            cmd,
+            check=False,
+            timeout=timeout,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        meta = ffprobe_info(tmp_mp4)
+        if res.returncode == 0 and meta["ok"] and MIN_VIDEO_BYTES <= meta["size"] <= HARD_ASSET_CAP_BYTES:
+            os.replace(tmp_mp4, out_mp4)
+            return True, chat_offset
+        return False, 0.0
+    except Exception as exc:
+        print(f"[media] Preview snapshot error: {exc}", flush=True)
+        return False, 0.0
+    finally:
+        for p in (tmp_raw, tmp_mp4):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
 
 
 def generate_sprite_sheet(mp4_path: str, out_jpg: str, timeout: int = 180) -> bool:

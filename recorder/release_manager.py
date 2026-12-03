@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import traceback
@@ -10,19 +11,39 @@ from datetime import datetime
 from recorder.config import (
     ICONS,
     MIN_VIDEO_BYTES,
+    OUT_DIR,
+    PREVIEW_MIN_FREE_DISK_BYTES,
     REMOTE_VERIFY_RATIO,
     REPO,
     SESSION_WINDOW_SEC,
     iraq_now_str,
 )
 from recorder.media import (
+    ffprobe_info,
     find_raw_file,
     generate_sprite_sheet,
-    remux_flv_to_mp4,
+    get_free_disk_bytes,
+    remux_and_split_if_needed,
+    remux_preview_snapshot,
     strict_verify_mp4,
     strip_raw_suffix,
 )
-from recorder.player_builder import build_html, load_and_merge_events, write_ass
+from recorder.player_builder import (
+    build_html,
+    load_and_merge_events,
+    slice_events_for_segment,
+    write_ass,
+    write_jsonl,
+    write_srt,
+)
+
+PREVIEW_ASSET_NAMES = (
+    "LIVE_PREVIEW_A.mp4",
+    "LIVE_PREVIEW_B.mp4",
+    "LIVE_PREVIEW_A_thumbs.jpg",
+    "LIVE_PREVIEW_B_thumbs.jpg",
+    "LIVE_PREVIEW_Player.html",
+)
 
 
 def _parse_iso_ts(iso_str: str | None) -> float:
@@ -74,7 +95,7 @@ def ensure_release(tag: str, title_str: str, notes_str: str) -> bool:
     vr = subprocess.run(["gh", "release", "view", tag], capture_output=True, text=True, timeout=30)
     if vr.returncode == 0:
         subprocess.run(
-            ["gh", "release", "edit", tag, "--notes", notes_str],
+            ["gh", "release", "edit", tag, "--title", title_str, "--notes", notes_str],
             capture_output=True,
             text=True,
             timeout=30,
@@ -108,6 +129,24 @@ def upload_asset_with_retry(tag: str, filepath: str, verify_size: bool = True, r
     return False
 
 
+def cleanup_preview_assets_remote(tag: str) -> None:
+    try:
+        vr = subprocess.run(["gh", "release", "view", tag, "--json", "assets"], capture_output=True, text=True, timeout=25)
+        if vr.returncode != 0 or not vr.stdout.strip():
+            return
+        names = {a.get("name", "") for a in (json.loads(vr.stdout).get("assets") or [])}
+        for pname in PREVIEW_ASSET_NAMES:
+            if pname in names:
+                subprocess.run(
+                    ["gh", "release", "delete-asset", tag, pname, "--yes"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+    except Exception:
+        pass
+
+
 class ReleaseManager:
     def __init__(self, state: dict, state_lock: threading.Lock, guest_hunter=None):
         self.state = state
@@ -121,6 +160,33 @@ class ReleaseManager:
         st = self.state[u]
         clean_base = os.path.basename(base_prefix).replace(f"TK_{u}_", "stream_").replace(u, "stream")
         return os.path.join(st["dir"], clean_base)
+
+    def _build_title_and_notes(self, u: str, u_dir: str, is_preview: bool = False) -> tuple[str, str]:
+        target_guest = (self.guest_hunter.get_host_target(u) if self.guest_hunter else None) or _read_guest_meta(u_dir)
+        now_iq = iraq_now_str()
+        prefix_icon = "🔴 معاينة حية " if is_preview else ""
+        if target_guest:
+            icon = ICONS.get(target_guest, "🟣")
+            title_str = f"{icon} {prefix_icon}بث {target_guest} (قست عند @{u}) ({now_iq})"
+        else:
+            icon = ICONS.get(u, "🟣")
+            title_str = f"{icon} {prefix_icon}بث {u} ({now_iq})"
+
+        c_badge = self.guest_hunter.get_cookie_badge() if self.guest_hunter else "⚪ غير مضبوطة"
+        scans = self.guest_hunter.stats["valid_scans"] if self.guest_hunter else 0
+        uid_txt = "نعم" if (self.guest_hunter and self.guest_hunter.stats["uid_resolved"]) else "لا"
+        feed_note = " | ⚠️ feed محجوب 403 من IP السحابة" if (self.guest_hunter and self.guest_hunter.stats.get("feed_blocked")) else ""
+        mode_line = (
+            "- 🔴 **الحالة:** البث ما زال يُسجّل — استخدم `LIVE_PREVIEW_Player.html` للمعاينة الفورية بدون تقطيع\n"
+            if is_preview
+            else "- 🛡️ **بوابة فحص الفيديو (ffprobe ≥90% مدة / ≥70% حجم + قص صفري على Keyframe):** تم الاجتياز\n"
+        )
+        notes_str = (
+            f"بث الحساب: `{u}` | توقيت العراق (UTC+3): `{now_iq}`\n"
+            f"{mode_line}"
+            f"- 🔑 **حالة صلاحية `TIKTOK_COOKIES`:** {c_badge} (جولات صالحة: `{scans}` | مطابقة `user_id`: `{uid_txt}`{feed_note})"
+        )
+        return title_str, notes_str
 
     def get_or_reuse_session_tag(self, u: str) -> str:
         now = time.time()
@@ -174,10 +240,9 @@ class ReleaseManager:
         self,
         tag: str,
         u_dir: str,
-        current_mp4_name: str,
-        current_thumb_name: str,
-        current_events: list[dict],
+        local_parts: dict[str, dict],
     ) -> list[dict]:
+        """Build unified playlist of all real stream_*.mp4 assets (excluding LIVE_PREVIEW_*)."""
         assets = []
         try:
             vr = subprocess.run(
@@ -192,7 +257,10 @@ class ReleaseManager:
             assets = []
 
         asset_names = {a.get("name", "") for a in assets}
-        mp4_names = sorted({n for n in asset_names if n.endswith(".mp4")} | {current_mp4_name})
+        mp4_names = sorted(
+            {n for n in asset_names if n.endswith(".mp4") and not n.startswith("LIVE_PREVIEW_")}
+            | set(local_parts.keys())
+        )
 
         pl_dir = os.path.join(u_dir, "pl_tmp")
         shutil.rmtree(pl_dir, ignore_errors=True)
@@ -204,20 +272,16 @@ class ReleaseManager:
                 bname = mname[:-4]
                 v_url = f"https://github.com/{REPO}/releases/download/{tag}/{mname}"
                 t_name = bname + "_thumbs.jpg"
-                has_thumb = (
-                    (mname == current_mp4_name and os.path.exists(os.path.join(u_dir, current_thumb_name)))
-                    or (t_name in asset_names)
-                )
-                t_url = f"https://github.com/{REPO}/releases/download/{tag}/{t_name}" if has_thumb else ""
-
-                if mname == current_mp4_name:
-                    evs = current_events
+                if mname in local_parts:
+                    lp = local_parts[mname]
+                    has_thumb = bool(lp.get("has_thumb")) or (t_name in asset_names)
+                    evs = lp.get("events") or []
                 else:
+                    has_thumb = t_name in asset_names
                     jl_name = bname + ".jsonl"
                     j_name = bname + ".json"
                     s_name = bname + ".srt"
-                    dl_targets = [n for n in (jl_name, j_name, s_name) if n in asset_names]
-                    for dn in dl_targets:
+                    for dn in (n for n in (jl_name, j_name, s_name) if n in asset_names):
                         subprocess.run(
                             ["gh", "release", "download", tag, "-p", dn, "-D", pl_dir, "--clobber"],
                             check=False,
@@ -230,13 +294,110 @@ class ReleaseManager:
                         json_path=os.path.join(pl_dir, j_name),
                         srt_path=os.path.join(pl_dir, s_name),
                     )
+                t_url = f"https://github.com/{REPO}/releases/download/{tag}/{t_name}" if has_thumb else ""
                 parts.append({"part": idx + 1, "video_url": v_url, "thumb_url": t_url, "events": evs})
         finally:
             shutil.rmtree(pl_dir, ignore_errors=True)
         return parts
 
+    def upload_live_preview(self, u: str, active_raw: str, reason: str = "auto") -> bool:
+        """Create and upload a non-disruptive A/B rotated LIVE_PREVIEW snapshot while recording continues."""
+        if get_free_disk_bytes(OUT_DIR) < PREVIEW_MIN_FREE_DISK_BYTES:
+            print(f"[preview:{u}] Skipped ({reason}): free disk < 5 GB safety floor.", flush=True)
+            return False
+
+        with self.state_lock:
+            st = self.state.get(u)
+            if not st:
+                return False
+            u_dir = st["dir"]
+            slot = st.get("preview_slot", "A")
+            jsonl_src = st.get("jsonl")
+            srt_src = st.get("srt")
+
+        work_dir = tempfile.mkdtemp(prefix=f"preview_{u}_")
+        try:
+            mp4_name = f"LIVE_PREVIEW_{slot}.mp4"
+            thumb_name = f"LIVE_PREVIEW_{slot}_thumbs.jpg"
+            mp4_out = os.path.join(work_dir, mp4_name)
+            thumb_out = os.path.join(work_dir, thumb_name)
+            html_out = os.path.join(work_dir, "LIVE_PREVIEW_Player.html")
+
+            ok_remux, chat_offset = remux_preview_snapshot(active_raw, work_dir, mp4_out)
+            if not ok_remux:
+                return False
+
+            # Snapshot chat files safely
+            jl_copy = os.path.join(work_dir, "chat.jsonl")
+            srt_copy = os.path.join(work_dir, "chat.srt")
+            if jsonl_src and os.path.exists(jsonl_src):
+                try:
+                    shutil.copyfile(jsonl_src, jl_copy)
+                except Exception:
+                    pass
+            if srt_src and os.path.exists(srt_src):
+                try:
+                    shutil.copyfile(srt_src, srt_copy)
+                except Exception:
+                    pass
+            events = load_and_merge_events(jsonl_path=jl_copy, srt_path=srt_copy)
+            if chat_offset > 0:
+                events = slice_events_for_segment(events, chat_offset, None, is_last=True)
+
+            has_thumb = generate_sprite_sheet(mp4_out, thumb_out, timeout=75)
+
+            with self.upload_lock:
+                tag = self.get_or_reuse_session_tag(u)
+                title_str, notes_str = self._build_title_and_notes(u, u_dir, is_preview=True)
+                if not ensure_release(tag, title_str, notes_str):
+                    return False
+                self.session_tags[u] = (tag, time.time())
+
+                v_url = f"https://github.com/{REPO}/releases/download/{tag}/{mp4_name}"
+                t_url = f"https://github.com/{REPO}/releases/download/{tag}/{thumb_name}" if has_thumb else ""
+                build_html([{"part": 1, "video_url": v_url, "thumb_url": t_url, "events": events}], html_out)
+
+                if not upload_asset_with_retry(tag, mp4_out, verify_size=True, retries=2):
+                    return False
+                if has_thumb:
+                    upload_asset_with_retry(tag, thumb_out, verify_size=False, retries=2)
+                upload_asset_with_retry(tag, html_out, verify_size=True, retries=2)
+
+            with self.state_lock:
+                if u in self.state:
+                    self.state[u]["preview_slot"] = "B" if slot == "A" else "A"
+                    self.state[u]["last_preview_ts"] = time.time()
+            print(f"[preview:{u}] Uploaded {mp4_name} + LIVE_PREVIEW_Player.html ({reason}) -> {tag}", flush=True)
+            return True
+        except Exception as exc:
+            print(f"[preview:{u}] Failed ({reason}): {exc}", flush=True)
+            return False
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            with self.state_lock:
+                if u in self.state:
+                    self.state[u]["preview_running"] = False
+
+    def async_live_preview(self, u: str, active_raw: str, reason: str = "auto") -> bool:
+        with self.state_lock:
+            st = self.state.get(u)
+            if not st or st.get("preview_running"):
+                return False
+            st["preview_running"] = True
+        t = threading.Thread(
+            target=self.upload_live_preview,
+            args=(u, active_raw, reason),
+            daemon=True,
+            name=f"preview-{u}",
+        )
+        t.start()
+        return True
+
     def _salvage_raw_file(self, u: str, raw_path: str) -> bool:
         if not raw_path or not os.path.exists(raw_path) or os.path.getsize(raw_path) < MIN_VIDEO_BYTES:
+            return False
+        if os.path.getsize(raw_path) > 2_000_000_000:
+            print(f"[salvage:{u}] Raw file > 2 GB cannot upload directly; keeping on disk.", flush=True)
             return False
         tag = self.get_or_reuse_session_tag(u)
         title_str = f"⚠️ نسخة خام احتياطية {u} ({iraq_now_str()})"
@@ -290,96 +451,103 @@ class ReleaseManager:
 
         raw_file = find_raw_file(base_prefix)
         mp4_orig = base_prefix + ".mp4"
+        segments: list[dict] = []
 
-        if raw_file and (not os.path.exists(mp4_orig) or not strict_verify_mp4(raw_file, mp4_orig)):
-            if not remux_flv_to_mp4(raw_file, mp4_orig):
-                if not (os.path.exists(mp4_orig) and strict_verify_mp4(None, mp4_orig)):
-                    if os.path.exists(mp4_orig):
-                        try:
-                            os.remove(mp4_orig)
-                        except Exception:
-                            pass
+        if raw_file and os.path.exists(raw_file):
+            segments = remux_and_split_if_needed(raw_file, clean_prefix)
+            if not segments:
+                if os.path.exists(mp4_orig) and strict_verify_mp4(None, mp4_orig):
+                    dst_mp4 = clean_prefix + ".mp4"
+                    if mp4_orig != dst_mp4:
+                        os.replace(mp4_orig, dst_mp4)
+                    meta = ffprobe_info(dst_mp4)
+                    segments = [{"mp4": dst_mp4, "start": 0.0, "end": meta["duration"], "duration": meta["duration"]}]
+                else:
                     self._salvage_raw_file(u, raw_file)
                     return False
-
-        raw_ref = raw_file if (raw_file and os.path.exists(raw_file)) else None
-        if not strict_verify_mp4(raw_ref, mp4_orig):
-            if raw_ref:
-                self._salvage_raw_file(u, raw_ref)
+        elif os.path.exists(mp4_orig) and strict_verify_mp4(None, mp4_orig):
+            dst_mp4 = clean_prefix + ".mp4"
+            if mp4_orig != dst_mp4:
+                os.replace(mp4_orig, dst_mp4)
+            meta = ffprobe_info(dst_mp4)
+            segments = [{"mp4": dst_mp4, "start": 0.0, "end": meta["duration"], "duration": meta["duration"]}]
+        else:
             return False
 
-        for ext in (".mp4", ".jsonl", ".json", ".srt", ".ass"):
-            src = base_prefix + ext
-            dst = clean_prefix + ext
-            if os.path.exists(src) and src != dst:
-                os.replace(src, dst)
-
-        mp4_path = clean_prefix + ".mp4"
-        jsonl_path = clean_prefix + ".jsonl"
-        json_path = clean_prefix + ".json"
-        srt_path = clean_prefix + ".srt"
-        ass_path = clean_prefix + ".ass"
-        thumb_path = clean_prefix + "_thumbs.jpg"
-        html_path = os.path.join(u_dir, "TikTok_Player.html")
-
-        generate_sprite_sheet(mp4_path, thumb_path)
-
-        tag = self.get_or_reuse_session_tag(u)
-        events = load_and_merge_events(jsonl_path=jsonl_path, json_path=json_path, srt_path=srt_path, ass_path=ass_path)
-        if events:
-            write_ass(events, ass_path)
-
-        mp4_name = os.path.basename(mp4_path)
-        thumb_name = os.path.basename(thumb_path)
-        local_mp4_sz = os.path.getsize(mp4_path)
-
-        playlist = self._build_unified_playlist(tag, u_dir, mp4_name, thumb_name, events)
-        build_html(playlist, html_path)
-
-        target_guest = (self.guest_hunter.get_host_target(u) if self.guest_hunter else None) or _read_guest_meta(u_dir)
-        now_iq = iraq_now_str()
-        if target_guest:
-            icon = ICONS.get(target_guest, "🟣")
-            title_str = f"{icon} بث {target_guest} (قست عند @{u}) ({now_iq})"
-        else:
-            icon = ICONS.get(u, "🟣")
-            title_str = f"{icon} بث {u} ({now_iq})"
-
-        c_badge = self.guest_hunter.get_cookie_badge() if self.guest_hunter else "⚪ غير مضبوطة"
-        scans = self.guest_hunter.stats["valid_scans"] if self.guest_hunter else 0
-        uid_txt = "نعم" if (self.guest_hunter and self.guest_hunter.stats["uid_resolved"]) else "لا"
-        feed_note = " | ⚠️ feed محجوب 403 من IP السحابة" if (self.guest_hunter and self.guest_hunter.stats.get("feed_blocked")) else ""
-        notes_str = (
-            f"بث الحساب: `{u}` | توقيت العراق (UTC+3): `{now_iq}`\n"
-            f"- 🛡️ **بوابة فحص الفيديو (ffprobe ≥90% مدة / ≥70% حجم):** تم الاجتياز\n"
-            f"- 🔑 **حالة صلاحية `TIKTOK_COOKIES`:** {c_badge} (جولات صالحة: `{scans}` | مطابقة `user_id`: `{uid_txt}`{feed_note})"
+        # Merge full stream events from base/clean sidecars before slicing per keyframe segment
+        all_events = load_and_merge_events(
+            jsonl_path=base_prefix + ".jsonl" if os.path.exists(base_prefix + ".jsonl") else clean_prefix + ".jsonl",
+            json_path=base_prefix + ".json" if os.path.exists(base_prefix + ".json") else clean_prefix + ".json",
+            srt_path=base_prefix + ".srt" if os.path.exists(base_prefix + ".srt") else clean_prefix + ".srt",
+            ass_path=base_prefix + ".ass" if os.path.exists(base_prefix + ".ass") else clean_prefix + ".ass",
         )
 
+        tag = self.get_or_reuse_session_tag(u)
+        title_str, notes_str = self._build_title_and_notes(u, u_dir, is_preview=False)
         if not ensure_release(tag, title_str, notes_str):
             return False
         self.session_tags[u] = (tag, time.time())
 
-        mp4_ok = verify_remote_asset(tag, mp4_name, local_mp4_sz)
-        if not mp4_ok:
-            mp4_ok = upload_asset_with_retry(tag, mp4_path, verify_size=True, retries=3)
-        if not mp4_ok:
+        local_parts: dict[str, dict] = {}
+        files_to_cleanup: set[str] = set()
+        if raw_file:
+            files_to_cleanup.add(raw_file)
+        for ext in (".jsonl", ".json", ".srt", ".ass", ".mp4"):
+            files_to_cleanup.add(base_prefix + ext)
+            files_to_cleanup.add(clean_prefix + ext)
+
+        total_segs = len(segments)
+        for idx, seg in enumerate(segments):
+            seg_mp4 = seg["mp4"]
+            seg_base = seg_mp4[:-4]
+            seg_mp4_name = os.path.basename(seg_mp4)
+            seg_jsonl = seg_base + ".jsonl"
+            seg_srt = seg_base + ".srt"
+            seg_ass = seg_base + ".ass"
+            seg_thumb = seg_base + "_thumbs.jpg"
+            files_to_cleanup.update((seg_mp4, seg_jsonl, seg_srt, seg_ass, seg_thumb))
+
+            seg_events = (
+                all_events
+                if total_segs == 1
+                else slice_events_for_segment(all_events, seg["start"], seg["end"], is_last=(idx == total_segs - 1))
+            )
+            if seg_events:
+                write_jsonl(seg_events, seg_jsonl)
+                write_srt(seg_events, seg_srt)
+                write_ass(seg_events, seg_ass)
+
+            has_thumb = generate_sprite_sheet(seg_mp4, seg_thumb)
+            local_parts[seg_mp4_name] = {"events": seg_events, "has_thumb": has_thumb}
+
+            local_mp4_sz = os.path.getsize(seg_mp4)
+            mp4_ok = verify_remote_asset(tag, seg_mp4_name, local_mp4_sz)
+            if not mp4_ok:
+                mp4_ok = upload_asset_with_retry(tag, seg_mp4, verify_size=True, retries=3)
+            if not mp4_ok:
+                return False
+
+            for side_f in (seg_jsonl, seg_srt, seg_ass, seg_thumb):
+                if os.path.exists(side_f) and os.path.getsize(side_f) > 0:
+                    if not upload_asset_with_retry(tag, side_f, verify_size=True, retries=3):
+                        return False
+
+        html_path = os.path.join(u_dir, "TikTok_Player.html")
+        files_to_cleanup.add(html_path)
+        playlist = self._build_unified_playlist(tag, u_dir, local_parts)
+        build_html(playlist, html_path)
+        if not upload_asset_with_retry(tag, html_path, verify_size=True, retries=3):
             return False
 
-        all_sidecars_ok = True
-        for side_f in (jsonl_path, json_path, srt_path, ass_path, thumb_path, html_path):
-            if os.path.exists(side_f) and os.path.getsize(side_f) > 0:
-                if not upload_asset_with_retry(tag, side_f, verify_size=True, retries=3):
-                    all_sidecars_ok = False
-
-        if not all_sidecars_ok:
-            return False
+        # Final upload verified >=98% -> remove temporary LIVE_PREVIEW assets from Release
+        cleanup_preview_assets_remote(tag)
 
         with self.state_lock:
             st["uploaded"].add(base_prefix)
             st["uploaded"].add(clean_prefix)
-            st["part_count"] = st.get("part_count", 0) + 1
+            st["part_count"] = st.get("part_count", 0) + total_segs
 
-        for p in (mp4_path, raw_file, jsonl_path, json_path, srt_path, ass_path, thumb_path, html_path):
+        for p in files_to_cleanup:
             if p and os.path.exists(p):
                 try:
                     os.remove(p)

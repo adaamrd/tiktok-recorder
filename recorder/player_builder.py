@@ -138,6 +138,71 @@ def load_and_merge_events(
     return merged
 
 
+def slice_events_for_segment(
+    events: list[dict],
+    start_sec: float,
+    end_sec: float | None = None,
+    is_last: bool = False,
+) -> list[dict]:
+    """Slice and shift events to exact keyframe segment boundaries (0.00s sync) carrying forward latest stats."""
+    out: list[dict] = []
+    last_v, last_l, last_sup = "", "", []
+    for ev in events:
+        t = float(ev.get("t", 0))
+        if t < start_sec:
+            if ev.get("type") == "stats":
+                if ev.get("v"):
+                    last_v = str(ev["v"])
+                if ev.get("l"):
+                    last_l = str(ev["l"])
+                if ev.get("sup"):
+                    last_sup = list(ev["sup"])
+            continue
+        if not is_last and end_sec is not None and t >= end_sec:
+            continue
+        cp = dict(ev)
+        cp["t"] = max(0, int(round(t - start_sec)))
+        out.append(cp)
+    if start_sec > 0 and (last_v or last_l or last_sup):
+        seed = {"t": 0, "type": "stats"}
+        if last_v:
+            seed["v"] = last_v
+        if last_l:
+            seed["l"] = last_l
+        if last_sup:
+            seed["sup"] = last_sup
+        out.insert(0, seed)
+    return out
+
+
+def write_jsonl(events: list[dict], jsonl_path: str) -> None:
+    tmp = f"{jsonl_path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for ev in events:
+            f.write(json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n")
+    os.replace(tmp, jsonl_path)
+
+
+def write_srt(events: list[dict], srt_path: str) -> None:
+    def _fmt(sec: int) -> str:
+        sec = max(0, int(sec))
+        return f"{sec // 3600:02d}:{(sec % 3600) // 60:02d}:{sec % 60:02d},000"
+
+    tmp = f"{srt_path}.{os.getpid()}.tmp"
+    idx = 0
+    with open(tmp, "w", encoding="utf-8") as f:
+        for ev in events:
+            if ev.get("type") == "chat":
+                c = clean_emojis(str(ev.get("c", ""))).strip()
+                if not c:
+                    continue
+                idx += 1
+                t = max(0, int(ev.get("t", 0)))
+                u = str(ev.get("u", "User"))
+                f.write(f"{idx}\n{_fmt(t)} --> {_fmt(t + 4)}\n[{u}]: {c}\n\n")
+    os.replace(tmp, srt_path)
+
+
 def compact_events_to_tuples(events: list[dict]) -> list[list]:
     """Encode events as compact arrays: 0=chat, 1=gift, 2=stats, 3=pk."""
     rows: list[list] = []
@@ -252,10 +317,6 @@ def _resolve_template_path(template_path: str | None = None) -> str:
     if template_path and os.path.exists(template_path):
         return template_path
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    for fname in ("player.html", "player_template.html"):
-        cand = os.path.join(repo_root, "templates", fname)
-        if os.path.exists(cand):
-            return cand
     return os.path.join(repo_root, "templates", "player.html")
 
 

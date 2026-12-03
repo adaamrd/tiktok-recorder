@@ -43,7 +43,7 @@ def rebuild_keep_release(keep_tag: str) -> None:
         return
     assets = json.loads(vr.stdout).get("assets") or []
     asset_map = {a["name"]: int(a.get("size") or 0) for a in assets if a.get("name")}
-    mp4_names = sorted([n for n in asset_map if n.endswith(".mp4")])
+    mp4_names = sorted([n for n in asset_map if n.endswith(".mp4") and not n.startswith("LIVE_PREVIEW_")])
     if not mp4_names:
         print(f"[rebuild] No MP4 assets in {keep_tag}.", flush=True)
         return
@@ -77,7 +77,6 @@ def rebuild_keep_release(keep_tag: str) -> None:
                     except Exception:
                         pass
 
-            # Download chat files for this part
             jl_name, j_name, s_name = bname + ".jsonl", bname + ".json", bname + ".srt"
             for fn in (jl_name, j_name, s_name):
                 if fn in asset_map:

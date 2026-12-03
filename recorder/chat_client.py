@@ -62,6 +62,48 @@ def append_jsonl_line(path: str | None, event_obj: dict) -> None:
         pass
 
 
+def _append_srt_entry(st: dict, elapsed: int, nick: str, text: str) -> None:
+    if not st.get("srt"):
+        return
+    st["cnt"] += 1
+    try:
+        with open(st["srt"], "a", encoding="utf-8") as f:
+            f.write(
+                f"{st['cnt']}\n"
+                f"{fmt_srt_time(elapsed)} --> {fmt_srt_time(elapsed + 4)}\n"
+                f"[{nick}]: {text}\n\n"
+            )
+    except Exception:
+        pass
+
+
+def _buffer_pre_event(st: dict, event_obj: dict) -> None:
+    now = time.time()
+    buf = st.setdefault("pre_events", [])
+    buf.append((now, event_obj))
+    cutoff = now - 25.0
+    if len(buf) > 300 or (buf and buf[0][0] < cutoff):
+        st["pre_events"] = [(ts, ev) for ts, ev in buf[-300:] if ts >= cutoff]
+
+
+def flush_pre_events(st: dict) -> None:
+    """Must be called while holding st['lock'] right after st['start'] and st['jsonl'] are set."""
+    start_ts = st.get("start")
+    buf = st.get("pre_events")
+    if not start_ts or not buf:
+        return
+    for ts, ev in buf:
+        if ts < start_ts - 2.0:
+            continue
+        elapsed = max(0, int(ts - start_ts))
+        out = dict(ev)
+        out["t"] = elapsed
+        if out.get("type") == "chat":
+            _append_srt_entry(st, elapsed, str(out.get("u", "User")), str(out.get("c", "")))
+        append_jsonl_line(st.get("jsonl"), out)
+    st["pre_events"] = []
+
+
 def start_chat_thread(
     username: str,
     st: dict,
@@ -95,66 +137,59 @@ def start_chat_thread(
             @client.on(CommentEvent)
             async def on_comment(event: CommentEvent):
                 with st["lock"]:
-                    if not st["start"]:
-                        return
-                    elapsed = max(0, int(time.time() - st["start"]))
-                    st["cnt"] += 1
                     nick = getattr(event.user, "nickname", "User")
                     text = clean_emojis(getattr(event, "comment", ""))
                     if not text:
                         return
-                    if st["srt"]:
-                        try:
-                            with open(st["srt"], "a", encoding="utf-8") as f:
-                                f.write(
-                                    f"{st['cnt']}\n"
-                                    f"{fmt_srt_time(elapsed)} --> {fmt_srt_time(elapsed + 4)}\n"
-                                    f"[{nick}]: {text}\n\n"
-                                )
-                        except Exception:
-                            pass
+                    if not st["start"]:
+                        _buffer_pre_event(st, {"type": "chat", "u": nick, "c": text})
+                        return
+                    elapsed = max(0, int(time.time() - st["start"]))
+                    _append_srt_entry(st, elapsed, nick, text)
                     append_jsonl_line(st["jsonl"], {"t": elapsed, "type": "chat", "u": nick, "c": text})
 
             @client.on(GiftEvent)
             async def on_gift(event: GiftEvent):
                 with st["lock"]:
-                    if not st["start"]:
-                        return
                     if getattr(event.gift, "streakable", False) and not getattr(event, "repeat_end", True):
                         return
-                    elapsed = max(0, int(time.time() - st["start"]))
                     nick = getattr(event.user, "nickname", "User")
                     gname = getattr(event.gift, "name", "Gift")
                     cnt = int(getattr(event, "repeat_count", 1) or 1)
                     d_cnt = int(getattr(event.gift, "diamond_count", 0) or 0) * cnt
-                    append_jsonl_line(
-                        st["jsonl"],
-                        {"t": elapsed, "type": "gift", "u": nick, "c": f"🎁 أرسل {gname} x{cnt}", "d": d_cnt},
-                    )
+                    ev_obj = {"type": "gift", "u": nick, "c": f"🎁 أرسل {gname} x{cnt}", "d": d_cnt}
+                    if not st["start"]:
+                        _buffer_pre_event(st, ev_obj)
+                        return
+                    ev_obj["t"] = max(0, int(time.time() - st["start"]))
+                    append_jsonl_line(st["jsonl"], ev_obj)
 
             @client.on(LinkMicArmiesEvent)
             async def on_pk_points(event: LinkMicArmiesEvent):
                 with st["lock"]:
-                    if not st["start"] or (time.time() - st["last_pk"] <= 4):
+                    if time.time() - st["last_pk"] <= 4:
                         return
                     st["last_pk"] = time.time()
-                    elapsed = max(0, int(time.time() - st["start"]))
                     try:
                         items = list(getattr(event, "battle_items", {}).values())
                         if len(items) >= 2:
                             s1 = int(getattr(items[0], "total_score", 0) or 0)
                             s2 = int(getattr(items[1], "total_score", 0) or 0)
-                            append_jsonl_line(st["jsonl"], {"t": elapsed, "type": "pk", "l": s1, "r": s2})
+                            ev_obj = {"type": "pk", "l": s1, "r": s2}
+                            if not st["start"]:
+                                _buffer_pre_event(st, ev_obj)
+                                return
+                            ev_obj["t"] = max(0, int(time.time() - st["start"]))
+                            append_jsonl_line(st["jsonl"], ev_obj)
                     except Exception:
                         pass
 
             @client.on(RoomUserSeqEvent)
             async def on_viewers(event: RoomUserSeqEvent):
                 with st["lock"]:
-                    if not st["start"] or (time.time() - st["last_stats"] <= 12):
+                    if time.time() - st["last_stats"] <= 12:
                         return
                     st["last_stats"] = time.time()
-                    elapsed = max(0, int(time.time() - st["start"]))
                     v = getattr(event, "m_total", 0)
                     sups = []
                     try:
@@ -165,21 +200,27 @@ def start_chat_thread(
                     except Exception:
                         pass
                     if v or sups:
-                        append_jsonl_line(
-                            st["jsonl"],
-                            {"t": elapsed, "type": "stats", "v": str(v) if v else "", "sup": sups},
-                        )
+                        ev_obj = {"type": "stats", "v": str(v) if v else "", "sup": sups}
+                        if not st["start"]:
+                            _buffer_pre_event(st, ev_obj)
+                            return
+                        ev_obj["t"] = max(0, int(time.time() - st["start"]))
+                        append_jsonl_line(st["jsonl"], ev_obj)
 
             @client.on(LikeEvent)
             async def on_likes(event: LikeEvent):
                 with st["lock"]:
-                    if not st["start"] or (time.time() - st["last_likes"] <= 15):
+                    if time.time() - st["last_likes"] <= 15:
                         return
                     st["last_likes"] = time.time()
-                    elapsed = max(0, int(time.time() - st["start"]))
                     tot = getattr(event, "total_likes", 0)
                     if tot:
-                        append_jsonl_line(st["jsonl"], {"t": elapsed, "type": "stats", "l": str(tot)})
+                        ev_obj = {"type": "stats", "l": str(tot)}
+                        if not st["start"]:
+                            _buffer_pre_event(st, ev_obj)
+                            return
+                        ev_obj["t"] = max(0, int(time.time() - st["start"]))
+                        append_jsonl_line(st["jsonl"], ev_obj)
 
             async def _run_session():
                 async def _watch_stop():

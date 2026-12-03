@@ -7,13 +7,19 @@ import sys
 import threading
 import time
 import traceback
+from datetime import datetime
 
-from recorder.chat_client import start_chat_thread
+from recorder.chat_client import flush_pre_events, start_chat_thread
 from recorder.config import (
     MAX_CONCURRENT_GUESTS,
+    MAX_CONTINUOUS_RAW_BYTES,
+    MIN_FREE_DISK_BYTES,
     MIN_VIDEO_BYTES,
     OUT_DIR,
-    SPLIT_SIZE_BYTES,
+    PREVIEW_COOLDOWN_SEC,
+    PREVIEW_INTERVAL_SEC,
+    PREVIEW_MIN_STREAM_BYTES,
+    SNAPSHOT_POLL_INTERVAL_SEC,
     STALL_TIMEOUT_SEC,
     get_cookie_bundle,
     get_initial_users,
@@ -21,7 +27,13 @@ from recorder.config import (
     write_upstream_cookies_json,
 )
 from recorder.guest_hunter import GuestHunter
-from recorder.media import RAW_SUFFIXES, find_raw_file, is_raw_stream_file, strip_raw_suffix
+from recorder.media import (
+    RAW_SUFFIXES,
+    find_raw_file,
+    get_free_disk_bytes,
+    is_raw_stream_file,
+    strip_raw_suffix,
+)
 from recorder.release_manager import ReleaseManager
 
 stop_requested = False
@@ -76,6 +88,29 @@ def _is_file_open_by_pid(pid: int | None, filepath: str) -> bool:
     return False
 
 
+def _get_latest_snapshot_run_id(since_ts: float) -> int | None:
+    """Check if snapshot_now.yml was dispatched after since_ts (zero-cost signaling)."""
+    try:
+        r = subprocess.run(
+            ["gh", "run", "list", "--workflow=snapshot_now.yml", "--limit", "1", "--json", "databaseId,createdAt"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if r.returncode != 0 or not r.stdout.strip():
+            return None
+        runs = json.loads(r.stdout)
+        if not runs:
+            return None
+        rid = int(runs[0].get("databaseId") or 0)
+        cts = datetime.fromisoformat(str(runs[0].get("createdAt", "")).replace("Z", "+00:00")).timestamp()
+        if rid > 0 and cts >= since_ts:
+            return rid
+    except Exception:
+        pass
+    return None
+
+
 def spawn_recorder_proc(u: str, u_dir: str) -> subprocess.Popen:
     cmd = [
         os.path.expanduser("~/.local/bin/uv"), "run", "python", "src/main.py",
@@ -127,8 +162,10 @@ def collect_pending_bases(u_dir: str) -> list[str]:
                 if bp:
                     bases.add(bp)
     for mp4 in glob.glob(os.path.join(u_dir, "*.mp4")):
+        bname = os.path.basename(mp4)
         if (
-            not is_raw_stream_file(mp4)
+            not bname.startswith("LIVE_PREVIEW_")
+            and not is_raw_stream_file(mp4)
             and not mp4.endswith(".part.mp4")
             and os.path.exists(mp4)
             and os.path.getsize(mp4) > MIN_VIDEO_BYTES
@@ -156,10 +193,11 @@ def main() -> None:
                     state[d] = {
                         "dir": p, "srt": None, "jsonl": None, "start": None, "cnt": 0,
                         "last_stats": 0, "last_likes": 0, "last_pk": 0,
-                        "lock": threading.Lock(), "active_flv": None,
+                        "lock": threading.Lock(), "active_flv": None, "pre_events": [],
                         "last_size": 0, "last_growth": 0, "proc": None, "chat_thread": None,
                         "uploaded": set(), "uploading": set(), "retired": set(),
                         "part_count": 0, "stopped": True,
+                        "last_preview_ts": 0.0, "preview_running": False, "preview_slot": "A",
                     }
             for _ in range(4):
                 pending = False
@@ -176,6 +214,9 @@ def main() -> None:
 
     guest_hunter: GuestHunter | None = None
     release_mgr: ReleaseManager | None = None
+    start_global = time.time()
+    last_snapshot_poll = 0.0
+    last_handled_snapshot_id = _get_latest_snapshot_run_id(0.0) or 0
 
     def _persist_guest_meta(u_dir: str, guest_of: str | None) -> None:
         if not guest_of:
@@ -223,6 +264,7 @@ def main() -> None:
                 "last_pk": 0.0,
                 "lock": threading.Lock(),
                 "active_flv": None,
+                "pre_events": [],
                 "last_size": 0,
                 "last_growth": time.time(),
                 "proc": None,
@@ -232,6 +274,9 @@ def main() -> None:
                 "retired": set(),
                 "part_count": 0,
                 "stopped": False,
+                "last_preview_ts": 0.0,
+                "preview_running": False,
+                "preview_slot": "A",
             }
             state[u] = st
             if u not in users_list:
@@ -267,7 +312,7 @@ def main() -> None:
 
     guest_hunter.start()
 
-    def tick_user(u: str) -> None:
+    def tick_user(u: str, manual_snapshot_requested: bool = False) -> None:
         with state_lock:
             st = state.get(u)
         if not st:
@@ -287,6 +332,7 @@ def main() -> None:
         if raw_files:
             latest_raw = max(raw_files, key=os.path.getmtime)
             cur_size = os.path.getsize(latest_raw)
+            now_ts = time.time()
             if latest_raw != st["active_flv"]:
                 prev_raw = seal_and_detach_active(st)
                 if prev_raw and os.path.exists(prev_raw) and os.path.getsize(prev_raw) > MIN_VIDEO_BYTES:
@@ -295,31 +341,48 @@ def main() -> None:
                         release_mgr.async_upload_stream(u, prev_bp)
                 base_name = strip_raw_suffix(latest_raw)
                 if base_name:
+                    # Anchor chat start to ~2s before first 512 KB flush for tight 0s sync
+                    mtime = os.path.getmtime(latest_raw)
+                    est_start = (mtime - 2.0) if (0 <= (now_ts - mtime) <= 20.0) else now_ts
                     with st["lock"]:
                         st["active_flv"] = latest_raw
                         st["last_size"] = cur_size
-                        st["last_growth"] = time.time()
+                        st["last_growth"] = now_ts
                         st["srt"] = base_name + ".srt"
                         st["jsonl"] = base_name + ".jsonl"
-                        st["start"] = time.time()
+                        st["start"] = est_start
                         st["cnt"] = 0
+                        st["last_preview_ts"] = now_ts
                         if not os.path.exists(st["srt"]):
                             with open(st["srt"], "w", encoding="utf-8") as f:
                                 f.write("")
+                        flush_pre_events(st)
             else:
                 if cur_size > st["last_size"]:
                     st["last_size"] = cur_size
-                    st["last_growth"] = time.time()
+                    st["last_growth"] = now_ts
 
                 still_open = _is_file_open_by_pid(proc_pid, latest_raw)
-                idle_sec = time.time() - st["last_growth"]
+                idle_sec = now_ts - st["last_growth"]
+                free_disk = get_free_disk_bytes(OUT_DIR)
 
+                # Case A: Stream ended naturally -> upload & keyframe-split if > 1.85 GB (0.00s gap)
                 if not still_open and cur_size > MIN_VIDEO_BYTES and idle_sec > 6:
                     finished_raw = seal_and_detach_active(st)
                     fin_bp = strip_raw_suffix(finished_raw) if finished_raw else None
                     if fin_bp:
                         release_mgr.async_upload_stream(u, fin_bp)
-                elif cur_size >= SPLIT_SIZE_BYTES or (cur_size > MIN_VIDEO_BYTES and idle_sec > STALL_TIMEOUT_SEC):
+                # Case B: Emergency safety split ONLY if raw >= 6 GB, disk < 4 GB, or hard 3-min stall
+                elif (
+                    cur_size >= MAX_CONTINUOUS_RAW_BYTES
+                    or (cur_size > MIN_VIDEO_BYTES and free_disk > 0 and free_disk < MIN_FREE_DISK_BYTES)
+                    or (cur_size > MIN_VIDEO_BYTES and idle_sec > STALL_TIMEOUT_SEC)
+                ):
+                    print(
+                        f"[main:{u}] Triggering safety flush (raw_mb={cur_size/1e6:.1f}, "
+                        f"free_gb={free_disk/1e9:.1f}, idle={idle_sec:.0f}s)",
+                        flush=True,
+                    )
                     graceful_stop(st["proc"])
                     finished_raw = seal_and_detach_active(st)
                     fin_bp = strip_raw_suffix(finished_raw) if finished_raw else None
@@ -327,6 +390,13 @@ def main() -> None:
                         release_mgr.async_upload_stream(u, fin_bp)
                     if not st["stopped"] and not stop_requested:
                         st["proc"] = spawn_recorder_proc(u, u_dir)
+                # Case C: Live Preview (on-demand OR automatic every 45 min) without interrupting recording
+                elif still_open and cur_size >= PREVIEW_MIN_STREAM_BYTES and not st.get("preview_running"):
+                    since_prev = now_ts - st.get("last_preview_ts", now_ts)
+                    if manual_snapshot_requested and since_prev >= PREVIEW_COOLDOWN_SEC:
+                        release_mgr.async_live_preview(u, latest_raw, reason="on-demand")
+                    elif since_prev >= PREVIEW_INTERVAL_SEC:
+                        release_mgr.async_live_preview(u, latest_raw, reason="auto-45m")
 
         now_ts = time.time()
         for bp in collect_pending_bases(u_dir):
@@ -342,19 +412,30 @@ def main() -> None:
                     continue
             release_mgr.async_upload_stream(u, bp)
 
-    start_global = time.time()
     max_sec = get_max_seconds()
-    print(f"[main] Started modular recorder for {users_list} (max {max_sec}s)", flush=True)
+    print(f"[main] Started continuous zero-gap recorder for {users_list} (max {max_sec}s)", flush=True)
 
     while (time.time() - start_global) < max_sec and not stop_requested:
         with state_lock:
             cur_users = list(users_list)
+            any_active_stream = any(state.get(x, {}).get("active_flv") for x in cur_users)
+
+        manual_snap = False
+        now_loop = time.time()
+        if any_active_stream and (now_loop - last_snapshot_poll) >= SNAPSHOT_POLL_INTERVAL_SEC:
+            last_snapshot_poll = now_loop
+            latest_snap_id = _get_latest_snapshot_run_id(start_global)
+            if latest_snap_id and latest_snap_id > last_handled_snapshot_id:
+                last_handled_snapshot_id = latest_snap_id
+                manual_snap = True
+                print(f"[main] Detected on-demand snapshot request (run_id={latest_snap_id})", flush=True)
+
         for u in cur_users:
             try:
-                tick_user(u)
+                tick_user(u, manual_snapshot_requested=manual_snap)
             except Exception:
                 traceback.print_exc()
-        time.sleep(5)
+        time.sleep(2)
 
     stop_requested = True
     with state_lock:
