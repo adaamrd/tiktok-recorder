@@ -3,279 +3,340 @@ import re
 import threading
 import time
 
-from recorder.config import (
-    COOKIE_JAR,
-    CORE_TARGET,
-    IDC,
-    KNOWN_CIRCLE_PATH,
-    MS_TOKEN,
-)
+from recorder.config import CORE_TARGETS, load_known_circle
 
 LINKMIC_KEYS = (
     "link_mic",
     "linker_detail",
     "multi_live",
     "social_interaction",
-    "battle_info",
-    "link_user_list",
     "linked_user_list",
-    "audience_id_list",
-    "channel_info",
-    "multi_guest_info",
+    "link_mic_info",
+    "linkmic_layout",
 )
 
-HOST_RE = re.compile(r"^[a-z0-9._]{2,35}$")
+FORBIDDEN_SCAN_KEYS = {
+    "recommend_reason",
+    "recommend_info",
+    "title",
+    "comments",
+    "comment",
+    "content",
+    "share_url",
+    "bio",
+    "signature",
+}
 
 
-def load_known_circle() -> dict:
-    data = {"target": CORE_TARGET, "target_user_id": "", "hosts": []}
-    try:
-        if KNOWN_CIRCLE_PATH.exists():
-            loaded = json.loads(KNOWN_CIRCLE_PATH.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data["target_user_id"] = str(loaded.get("target_user_id") or "").strip()
-                hosts = loaded.get("hosts") or []
-                data["hosts"] = [
-                    str(h).strip().lstrip("@").lower()
-                    for h in hosts
-                    if HOST_RE.fullmatch(str(h).strip().lstrip("@").lower())
-                    and str(h).strip().lstrip("@").lower() != CORE_TARGET
-                ]
-    except Exception:
-        pass
-    return data
+def _collect_identities_recursive(obj, unique_ids: set[str], user_ids: set[str]) -> None:
+    """Extract ONLY genuine user_id and unique_id/display_id fields from LinkMic structures."""
+    if isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (int, str)):
+                s = str(item).strip()
+                if s.isdigit() and len(s) >= 6:
+                    user_ids.add(s)
+            else:
+                _collect_identities_recursive(item, unique_ids, user_ids)
+        return
+    if not isinstance(obj, dict):
+        return
+    for k, v in obj.items():
+        kl = str(k).lower()
+        if kl in FORBIDDEN_SCAN_KEYS:
+            continue
+        if kl in ("unique_id", "display_id") and isinstance(v, str):
+            u = v.strip().lstrip("@").lower()
+            if u:
+                unique_ids.add(u)
+        elif kl in ("user_id", "user_id_str", "uid", "id", "id_str", "rival_anchor_id") and isinstance(v, (int, str)):
+            s = str(v).strip()
+            if s.isdigit() and len(s) >= 6:
+                user_ids.add(s)
+        elif kl in ("audience_id_list", "linked_user_ids", "guest_ids") and isinstance(v, list):
+            for item in v:
+                s = str(item).strip()
+                if s.isdigit() and len(s) >= 6:
+                    user_ids.add(s)
+        elif isinstance(v, (dict, list)):
+            _collect_identities_recursive(v, unique_ids, user_ids)
 
 
-def _extract_linkmic_blobs(room: dict) -> list:
-    """Extract ONLY genuine LinkMic / multi-guest structures (never recommend_reason or chat/title)."""
-    blobs = []
+def extract_linkmic_guest_identities(room: dict) -> tuple[set[str], set[str]]:
+    unique_ids: set[str] = set()
+    user_ids: set[str] = set()
     if not isinstance(room, dict):
-        return blobs
-    for k in LINKMIC_KEYS:
-        v = room.get(k)
-        if v:
-            blobs.append(v)
-    return blobs
+        return unique_ids, user_ids
+    for key in LINKMIC_KEYS:
+        blob = room.get(key)
+        if blob:
+            _collect_identities_recursive(blob, unique_ids, user_ids)
+    return unique_ids, user_ids
 
 
-def _blob_contains_target(blobs: list, target_uid: str) -> bool:
-    if not blobs:
-        return False
-    dump_str = " ".join(json.dumps(b, ensure_ascii=False).lower() for b in blobs if b)
-    tokens = set(re.findall(r"[a-z0-9._]+", dump_str))
-    if CORE_TARGET in tokens:
-        return True
-    if target_uid and target_uid in tokens:
-        return True
-    return False
+class GuestHunter:
+    def __init__(
+        self,
+        cookie_jar: dict[str, str],
+        idc: str,
+        ms_token: str,
+        is_global_stop,
+        on_guest_detected,
+        on_guest_departed,
+    ):
+        self.cookie_jar = cookie_jar
+        self.idc = idc
+        self.ms_token = ms_token
+        self.is_global_stop = is_global_stop
+        self.on_guest_detected = on_guest_detected
+        self.on_guest_departed = on_guest_departed
 
+        self.known_circle: set[str] = set(load_known_circle())
+        self.active_guest_hosts: dict[str, str] = {}   # host -> target_user
+        self.guest_miss_count: dict[str, int] = {}
+        self.target_user_ids: dict[str, str] = {}      # unique_id -> numeric user_id
+        self._lock = threading.Lock()
 
-def _resolve_target_uid(sess, cached_uid: str) -> str:
-    if cached_uid and cached_uid.isdigit():
-        return cached_uid
-    # Endpoint 1: Live room lookup for uniqueId
-    try:
-        params = {"aid": "1988", "sourceType": "54", "uniqueId": CORE_TARGET}
-        if MS_TOKEN:
-            params["msToken"] = MS_TOKEN
-        r = sess.get("https://www.tiktok.com/api-live/user/room/", params=params)
-        if r.status_code == 200 and r.content:
-            data = r.json().get("data") or {}
-            user = data.get("user") or {}
-            uid = str(user.get("id") or user.get("uid") or "").strip()
-            if uid.isdigit():
-                return uid
-    except Exception:
-        pass
-    # Endpoint 2: Web user detail fallback
-    try:
-        params = {"aid": "1988", "uniqueId": CORE_TARGET}
-        if MS_TOKEN:
-            params["msToken"] = MS_TOKEN
-        r = sess.get("https://www.tiktok.com/api/user/detail/", params=params)
-        if r.status_code == 200 and r.content:
-            user = ((r.json().get("userInfo") or {}).get("user") or {})
-            uid = str(user.get("id") or "").strip()
-            if uid.isdigit():
-                return uid
-    except Exception:
-        pass
-    return ""
+        self.stats = {
+            "cookie_status": "missing" if not cookie_jar else "checking",
+            "valid_scans": 0,
+            "rooms": 0,
+            "guests": 0,
+            "uid_resolved": False,
+            "last_err": "",
+        }
 
+    def get_cookie_badge(self) -> str:
+        st = self.stats["cookie_status"]
+        if st == "ok":
+            return "🟢 صالحة ومفعّلة"
+        if st == "invalid":
+            return "🔴 منتهية أو مرفوضة"
+        if st == "missing":
+            return "⚪ غير مضبوطة"
+        return "🟡 قيد الفحص"
 
-def _check_circle_host(sess, host: str, target_uid: str) -> tuple[bool, bool]:
-    """Check a specific known-circle host's active room & LinkMic info. Returns (valid_check, target_present)."""
-    try:
-        params = {"aid": "1988", "sourceType": "54", "uniqueId": host}
-        if MS_TOKEN:
-            params["msToken"] = MS_TOKEN
-        r = sess.get("https://www.tiktok.com/api-live/user/room/", params=params)
-        if r.status_code != 200 or not r.content:
-            return False, False
-        payload = r.json()
-        data = payload.get("data") or {}
-        if not data:
-            return False, False
-        live_room = data.get("liveRoom") or {}
-        status = int(live_room.get("status") or 0)
-        room_id = str(live_room.get("roomId") or (data.get("user") or {}).get("roomId") or "").strip()
-        if status != 2 or not room_id or room_id == "0":
-            return True, False
-        if _blob_contains_target(_extract_linkmic_blobs(live_room), target_uid):
-            return True, True
-        # Query webcast room info for full link_mic payload
-        r2_params = {"aid": "1988", "room_id": room_id}
-        if MS_TOKEN:
-            r2_params["msToken"] = MS_TOKEN
-        r2 = sess.get("https://webcast.tiktok.com/webcast/room/info/", params=r2_params)
-        if r2.status_code == 200 and r2.content:
-            r2_data = r2.json().get("data") or {}
-            if r2_data:
-                return True, _blob_contains_target(_extract_linkmic_blobs(r2_data), target_uid)
-        return True, False
-    except Exception:
-        return False, False
+    def get_host_target(self, host: str) -> str | None:
+        with self._lock:
+            return self.active_guest_hosts.get(host)
 
+    def _base_params(self, extra: dict | None = None) -> dict:
+        p = {"aid": "1988", "app_name": "tiktok_web", "device_platform": "web_pc"}
+        if self.ms_token:
+            p["msToken"] = self.ms_token
+        if extra:
+            p.update(extra)
+        return p
 
-def start_guest_hunter_thread(
-    radar_stats: dict,
-    guest_host_label: dict,
-    guest_miss_count: dict,
-    on_guest_found,
-    on_guest_left,
-    is_core_live_fn,
-    is_stopping_fn,
-    extra_host: str = "",
-) -> threading.Thread | None:
-    if not COOKIE_JAR:
-        radar_stats["cookie_checked"] = True
-        radar_stats["cookie_ok"] = False
-        radar_stats["last_err"] = "Missing TIKTOK_COOKIES"
-        return None
-    try:
-        from curl_cffi import requests as cf_requests
-    except Exception:
-        radar_stats["last_err"] = "curl_cffi unavailable"
-        return None
-
-    circle = load_known_circle()
-    known_hosts: set[str] = set(circle["hosts"])
-    if extra_host and HOST_RE.fullmatch(extra_host) and extra_host != CORE_TARGET:
-        known_hosts.add(extra_host)
-    radar_stats["target_uid"] = circle["target_user_id"]
-
-    cookies = dict(COOKIE_JAR)
-    if IDC and "tt-target-idc" not in cookies:
-        cookies["tt-target-idc"] = IDC
-    headers = {
-        "Accept": "application/json, text/plain, */*",
-        "Referer": "https://www.tiktok.com/live",
-        "Origin": "https://www.tiktok.com",
-    }
-    base_feed_endpoints = [
-        {"aid": "1988", "app_name": "tiktok_web", "device_platform": "web_pc", "channel_id": "42", "req_from": "webapp_following"},
-        {"aid": "1988", "app_name": "tiktok_web", "device_platform": "web_pc", "channel_id": "86", "req_from": "pc_web_following_live"},
-        {"aid": "1988", "app_name": "tiktok_web", "device_platform": "web_pc", "channel_id": "21", "req_from": "feed_following"},
-    ]
-
-    def hunter_loop() -> None:
-        while not is_stopping_fn():
-            radar_stats["scans"] += 1
-            active_guest_hosts: set[str] = set()
-            checked_circle_hosts: set[str] = set()
-            valid_feed_eps = 0
-
+    def _resolve_target_user_ids(self, sess) -> None:
+        for target in CORE_TARGETS:
+            if target in self.target_user_ids:
+                continue
+            # 1) Try live user room API (fast & returns user.id)
             try:
-                with cf_requests.Session(impersonate="chrome", headers=headers, cookies=cookies, timeout=15) as sess:
-                    if radar_stats["scans"] == 1 or radar_stats["scans"] % 15 == 0:
-                        try:
-                            pr_params = {"aid": "1988"}
-                            if MS_TOKEN:
-                                pr_params["msToken"] = MS_TOKEN
-                            pr = sess.get("https://www.tiktok.com/passport/web/account/info/", params=pr_params)
-                            pdata = (pr.json().get("data") or {}) if (pr.status_code == 200 and pr.content) else {}
-                            radar_stats["cookie_checked"] = True
-                            radar_stats["cookie_ok"] = bool(
-                                pdata.get("user_id_str") or pdata.get("user_id") or pdata.get("username")
-                            )
-                        except Exception as exc:
-                            radar_stats["cookie_checked"] = True
-                            radar_stats["cookie_ok"] = False
-                            radar_stats["last_err"] = type(exc).__name__
+                r = sess.get(
+                    "https://www.tiktok.com/api-live/user/room/",
+                    params=self._base_params({"sourceType": "54", "uniqueId": target}),
+                )
+                if r.status_code == 200 and r.content:
+                    data = r.json().get("data") or {}
+                    user = data.get("user") or {}
+                    uid = str(user.get("id") or user.get("uid") or "").strip()
+                    if uid.isdigit() and len(uid) >= 6:
+                        self.target_user_ids[target] = uid
+                        self.stats["uid_resolved"] = True
+                        print(f"[guest_hunter] Resolved {target} user_id={uid}", flush=True)
+                        continue
+            except Exception:
+                pass
+            # 2) Fallback: public profile page JSON
+            try:
+                r = sess.get(f"https://www.tiktok.com/@{target}")
+                if r.status_code == 200 and r.text:
+                    m = re.search(rf'"uniqueId":"{re.escape(target)}"[^}}]{{0,400}}?"id":"(\d{{6,}})"', r.text, re.I)
+                    if not m:
+                        m = re.search(rf'"id":"(\d{{6,}})"[^}}]{{0,400}}?"uniqueId":"{re.escape(target)}"', r.text, re.I)
+                    if m:
+                        self.target_user_ids[target] = m.group(1)
+                        self.stats["uid_resolved"] = True
+                        print(f"[guest_hunter] Resolved {target} user_id={m.group(1)} (profile)", flush=True)
+            except Exception:
+                pass
 
-                    if not radar_stats.get("target_uid"):
-                        uid = _resolve_target_uid(sess, "")
-                        if uid:
-                            radar_stats["target_uid"] = uid
-                            print(f"[radar] Resolved {CORE_TARGET} user_id={uid}")
+    def _matches_target(self, room: dict) -> str | None:
+        uids_str, uids_num = extract_linkmic_guest_identities(room)
+        for target in CORE_TARGETS:
+            t_uid = self.target_user_ids.get(target)
+            if target in uids_str or (t_uid and t_uid in uids_num):
+                return target
+        return None
 
-                    target_uid = radar_stats.get("target_uid") or ""
+    def _check_host_room_direct(self, sess, host: str) -> tuple[bool, str | None]:
+        """Returns (confirmed_checked, matched_target_or_None). Never treats errors as departure."""
+        try:
+            r = sess.get(
+                "https://www.tiktok.com/api-live/user/room/",
+                params=self._base_params({"sourceType": "54", "uniqueId": host}),
+            )
+            if r.status_code != 200 or not r.content:
+                return False, None
+            body = r.json()
+            data = body.get("data")
+            if not isinstance(data, dict):
+                return False, None
+            live_room = data.get("liveRoom") or {}
+            status = live_room.get("status")
+            room_id = str(live_room.get("roomId") or (data.get("user") or {}).get("roomId") or "").strip()
+            if status != 2 or not room_id or room_id == "0":
+                # Confirmed host is offline
+                return True, None
+            rr = sess.get(
+                "https://webcast.tiktok.com/webcast/room/info/",
+                params=self._base_params({"room_id": room_id}),
+            )
+            if rr.status_code != 200 or not rr.content:
+                return False, None
+            room_data = rr.json().get("data")
+            if not isinstance(room_data, dict):
+                return False, None
+            return True, self._matches_target(room_data)
+        except Exception:
+            return False, None
 
-                    # 1) Scan Following Live Feed
-                    for ep in base_feed_endpoints:
-                        try:
-                            params = dict(ep)
-                            if MS_TOKEN:
-                                params["msToken"] = MS_TOKEN
-                            r = sess.get("https://webcast.tiktok.com/webcast/feed/", params=params)
-                            if r.status_code != 200 or not r.content:
-                                continue
-                            payload = r.json()
-                            items = payload.get("data")
-                            if not isinstance(items, list) or len(items) == 0:
-                                continue
-                            valid_feed_eps += 1
-                            radar_stats["rooms"] += len(items)
-                            for item in items:
-                                room = item.get("data") or item.get("room") or item
-                                if not isinstance(room, dict):
+    def start(self) -> threading.Thread | None:
+        if not self.cookie_jar:
+            print("[guest_hunter] TIKTOK_COOKIES empty; radar disabled.", flush=True)
+            return None
+        try:
+            from curl_cffi import requests as cf_requests
+        except Exception:
+            print("[guest_hunter] curl_cffi unavailable; radar disabled.", flush=True)
+            return None
+
+        headers = {
+            "Accept": "application/json, text/plain, */*",
+            "Referer": "https://www.tiktok.com/live",
+            "x-tt-target-idc": self.idc,
+        }
+        feed_endpoints = [
+            {"channel_id": "42", "req_from": "webapp_following"},
+            {"channel_id": "86", "req_from": "pc_web_following_live"},
+            {"channel_id": "21", "req_from": "feed_following"},
+        ]
+
+        def hunter_loop() -> None:
+            cycle = 0
+            while not self.is_global_stop():
+                cycle += 1
+                detected_now: dict[str, str] = {}
+                confirmed_hosts_checked: set[str] = set()
+                non_empty_feed_hits = 0
+
+                try:
+                    with cf_requests.Session(
+                        impersonate="chrome",
+                        headers=headers,
+                        cookies=self.cookie_jar,
+                        timeout=15,
+                    ) as sess:
+                        if cycle == 1 or cycle % 15 == 0:
+                            try:
+                                pr = sess.get(
+                                    "https://www.tiktok.com/passport/web/account/info/",
+                                    params=self._base_params(),
+                                )
+                                pdata = (pr.json().get("data") or {}) if (pr.status_code == 200 and pr.content) else {}
+                                ok = bool(pdata.get("user_id_str") or pdata.get("user_id") or pdata.get("username"))
+                                self.stats["cookie_status"] = "ok" if ok else "invalid"
+                            except Exception:
+                                self.stats["cookie_status"] = "invalid"
+
+                        if not self.stats["uid_resolved"] or cycle % 30 == 0:
+                            self._resolve_target_user_ids(sess)
+
+                        # 1) Following live feeds
+                        for ep in feed_endpoints:
+                            try:
+                                r = sess.get(
+                                    "https://webcast.tiktok.com/webcast/feed/",
+                                    params=self._base_params(ep),
+                                )
+                                if r.status_code != 200 or not r.content:
                                     continue
-                                owner = room.get("owner") or {}
-                                host_id = str(owner.get("display_id") or owner.get("unique_id") or "").strip().lower()
-                                if not host_id or host_id == CORE_TARGET or not HOST_RE.fullmatch(host_id):
+                                items = r.json().get("data") or []
+                                if not items:
                                     continue
-                                if _blob_contains_target(_extract_linkmic_blobs(room), target_uid):
-                                    active_guest_hosts.add(host_id)
-                                    known_hosts.add(host_id)
-                        except Exception as exc:
-                            radar_stats["last_err"] = type(exc).__name__
+                                non_empty_feed_hits += 1
+                                self.stats["rooms"] += len(items)
+                                for item in items:
+                                    room = item.get("data") or item.get("room") or item
+                                    if not isinstance(room, dict):
+                                        continue
+                                    owner = room.get("owner") or {}
+                                    host_id = str(owner.get("display_id") or owner.get("unique_id") or "").strip().lower()
+                                    if not host_id or host_id in CORE_TARGETS or not re.fullmatch(r"[a-z0-9._]{2,35}", host_id):
+                                        continue
+                                    confirmed_hosts_checked.add(host_id)
+                                    matched = self._matches_target(room)
+                                    if matched:
+                                        detected_now[host_id] = matched
+                            except Exception as exc:
+                                self.stats["last_err"] = type(exc).__name__
 
-                    # 2) Scan Known Circle & currently tracked guest hosts directly
-                    probe_hosts = set(known_hosts) | set(guest_host_label.keys())
-                    radar_stats["circle_size"] = len(probe_hosts)
-                    for host in list(probe_hosts):
-                        if is_stopping_fn():
-                            break
-                        valid_c, found = _check_circle_host(sess, host, target_uid)
-                        if valid_c:
-                            checked_circle_hosts.add(host)
-                        if found:
-                            active_guest_hosts.add(host)
-                            known_hosts.add(host)
+                        # 2) Direct LinkMic check for known_circle + currently tracked guest hosts
+                        with self._lock:
+                            probe_hosts = list((self.known_circle | set(self.active_guest_hosts.keys())) - set(detected_now.keys()))
+                        for host in probe_hosts[:15]:
+                            if self.is_global_stop():
+                                break
+                            checked, matched = self._check_host_room_direct(sess, host)
+                            if checked:
+                                confirmed_hosts_checked.add(host)
+                                if matched:
+                                    detected_now[host] = matched
 
-                    if valid_feed_eps > 0 or checked_circle_hosts:
-                        radar_stats["valid_scans"] += 1
+                        if non_empty_feed_hits > 0 or confirmed_hosts_checked:
+                            self.stats["valid_scans"] += 1
 
-                    # Activate detected guest hosts (unless f_oody7 is live solo/hosting their own room)
-                    if active_guest_hosts and not is_core_live_fn():
-                        for host_id in active_guest_hosts:
-                            guest_miss_count[host_id] = 0
-                            on_guest_found(host_id, CORE_TARGET)
+                        # Activate detected guest hosts
+                        for host_id, t_user in detected_now.items():
+                            with self._lock:
+                                is_new = host_id not in self.active_guest_hosts
+                                self.active_guest_hosts[host_id] = t_user
+                                self.known_circle.add(host_id)
+                                self.guest_miss_count[host_id] = 0
+                            if is_new:
+                                self.stats["guests"] += 1
+                                print(f"[guest_hunter] Detected {t_user} as guest at @{host_id}", flush=True)
+                            self.on_guest_detected(host_id, t_user)
 
-                    # Departure detection ONLY on verified non-empty scans; stops recording even if host stays live
-                    for gh in list(guest_host_label.keys()):
-                        if gh in active_guest_hosts:
-                            guest_miss_count[gh] = 0
-                            continue
-                        if valid_feed_eps == 0 and gh not in checked_circle_hosts:
-                            continue
-                        guest_miss_count[gh] = guest_miss_count.get(gh, 0) + 1
-                        if guest_miss_count[gh] >= 6:
-                            on_guest_left(gh)
-            except Exception as exc:
-                radar_stats["last_err"] = type(exc).__name__
-            time.sleep(45)
+                        # Departure handling ONLY when we have confirmed valid scan data
+                        if non_empty_feed_hits > 0 or confirmed_hosts_checked:
+                            with self._lock:
+                                tracked = list(self.active_guest_hosts.keys())
+                            for gh in tracked:
+                                if gh in detected_now:
+                                    continue
+                                # Only count a miss if this host was confirmed checked (via direct room/info or non-empty feed)
+                                if gh not in confirmed_hosts_checked and non_empty_feed_hits == 0:
+                                    continue
+                                with self._lock:
+                                    self.guest_miss_count[gh] = self.guest_miss_count.get(gh, 0) + 1
+                                    misses = self.guest_miss_count[gh]
+                                if misses >= 3:
+                                    print(f"[guest_hunter] Confirmed guest departure from @{gh}; stopping & uploading.", flush=True)
+                                    with self._lock:
+                                        self.active_guest_hosts.pop(gh, None)
+                                        self.guest_miss_count.pop(gh, None)
+                                    self.on_guest_departed(gh)
+                except Exception as exc:
+                    self.stats["last_err"] = type(exc).__name__
 
-    th = threading.Thread(target=hunter_loop, name="guest-hunter", daemon=True)
-    th.start()
-    return th
+                for _ in range(45):
+                    if self.is_global_stop():
+                        break
+                    time.sleep(1)
+
+        th = threading.Thread(target=hunter_loop, daemon=True, name="guest-hunter")
+        th.start()
+        return th

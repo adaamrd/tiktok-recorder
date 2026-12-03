@@ -1,10 +1,10 @@
-name: TikTok Ultimate Recorder
+name: TikTok Ultimate Recorder (f_oody7)
 
 on:
   workflow_dispatch:
     inputs:
       extra_host:
-        description: 'يوزر إضافي اختياري (لو صعد f_oody7 قست عند مضيف جديد)'
+        description: 'يوزر مضيف إضافي (اختياري)'
         required: false
         default: ''
         type: string
@@ -29,52 +29,49 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Environment & Patch Upstream Recorder
+      - name: Setup Tools & Patch Upstream Recorder
         run: |
           command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y ffmpeg)
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           git clone --depth 1 https://github.com/Michele0303/tiktok-live-recorder.git
-          cd tiktok-live-recorder
-          "$HOME/.local/bin/uv" venv --python 3.11
-          "$HOME/.local/bin/uv" sync
-          "$HOME/.local/bin/uv" pip install TikTokLive yt-dlp httpx curl_cffi
-          cd ..
-          PYTHONPATH=. ./tiktok-live-recorder/.venv/bin/python -m recorder.video_patch
+          (cd tiktok-live-recorder && ~/.local/bin/uv venv --python 3.11 && ~/.local/bin/uv sync && ~/.local/bin/uv pip install TikTokLive yt-dlp httpx curl_cffi)
+          python3 -m recorder.video_patch
 
       - name: Run Modular Recorder (f_oody7 + Guest Hunter)
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           REPO: ${{ github.repository }}
           TIKTOK_COOKIES: ${{ secrets.TIKTOK_COOKIES }}
           EXTRA_HOST: ${{ inputs.extra_host || '' }}
           RUN_HOURS: ${{ inputs.hours || '5' }}
-        run: |
-          PYTHONPATH=. ./tiktok-live-recorder/.venv/bin/python -m recorder.main
+        run: PYTHONPATH=. ./tiktok-live-recorder/.venv/bin/python -m recorder.main
 
       - name: Finalize Remaining Streams (Safe Flush)
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           REPO: ${{ github.repository }}
           TIKTOK_COOKIES: ${{ secrets.TIKTOK_COOKIES }}
         run: |
           pkill -INT -f 'src/main.py -user' || true
-          sleep 8
+          sleep 10
           pkill -TERM -f 'src/main.py -user' || true
-          sleep 2
+          sleep 3
           if [ -x ./tiktok-live-recorder/.venv/bin/python ]; then
             FLUSH_ONLY=1 PYTHONPATH=. ./tiktok-live-recorder/.venv/bin/python -m recorder.main
           fi
 
-      - name: Trigger Successor Run (When Queue Empty)
+      - name: Trigger Successor Run (If Queue Empty)
         if: ${{ always() && !cancelled() && fromJSON(inputs.hours || '5') >= 4.7 }}
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           EXTRA_HOST: ${{ inputs.extra_host || '' }}
         run: |
-          BUSY=$(gh run list --workflow=recorder.yml --limit 15 --json status --jq '[.[] | select(.status=="queued" or .status=="waiting" or .status=="pending")] | length' 2>/dev/null || echo "0")
-          if [ "${BUSY:-0}" -eq 0 ]; then
+          PENDING=$(gh run list --workflow=recorder.yml --limit 10 --json status --jq '[.[] | select(.status=="queued" or .status=="waiting" or .status=="pending")] | length' 2>/dev/null || echo "0")
+          if [ "${PENDING:-0}" -eq 0 ]; then
             gh workflow run recorder.yml -f hours=5 -f extra_host="$EXTRA_HOST" || true
           fi

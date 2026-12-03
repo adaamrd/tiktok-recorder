@@ -4,17 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       keep_tag:
-        description: 'الإصدار السليم الذي سيتم الإبقاء عليه'
+        description: 'Release tag to keep'
         required: false
         default: 'v-f_oody7-1796256891'
         type: string
       rebuild_player:
-        description: 'إعادة بناء TikTok_Player.html المضغوط للإصدار المحفوظ'
-        required: false
-        default: true
-        type: boolean
-      rebuild_thumbs:
-        description: 'توليد صور thumbs.jpg الناقصة للإصدار المحفوظ'
+        description: 'Rebuild TikTok_Player.html and missing thumbs.jpg for keep_tag'
         required: false
         default: true
         type: boolean
@@ -23,26 +18,24 @@ permissions:
   contents: write
 
 jobs:
-  cleanup_and_rebuild:
+  cleanup:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     concurrency:
-      group: tiktok-cleanup-releases
+      group: cleanup-releases-maintenance
       cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Ensure FFmpeg
-        run: |
-          command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - name: Ensure FFmpeg Available
+        run: command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y ffmpeg)
 
-      - name: Run Release Cleanup & Player/Thumbs Rebuild
+      - name: Cleanup Old Releases & Rebuild Target Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           REPO: ${{ github.repository }}
           KEEP_TAG: ${{ inputs.keep_tag || 'v-f_oody7-1796256891' }}
           REBUILD_PLAYER: ${{ inputs.rebuild_player }}
-          REBUILD_THUMBS: ${{ inputs.rebuild_thumbs }}
-        run: |
-          PYTHONPATH=. python3 scripts/cleanup_releases.py
+        run: PYTHONPATH=. python3 scripts/cleanup_releases.py

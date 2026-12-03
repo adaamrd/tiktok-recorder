@@ -1,75 +1,67 @@
-"""Patches upstream tiktok-live-recorder to prevent duplicate FFmpeg remuxing
-and prioritize raw origin/or4 streams over audio-only (ao) streams."""
+import os
+import re
 
-from pathlib import Path
-
-VIDEO_MANAGEMENT_CODE = '''import os
-from utils.logger_manager import logger
+VIDEO_MANAGEMENT_NOOP = '''from utils.logger_manager import logger
 
 
 class VideoManagement:
     @staticmethod
     def convert_flv_to_mp4(file, *args, **kwargs):
-        """Defer single-pass atomic remux to recorder.media to avoid double FFmpeg
-        and prevent SIGKILL mid-remux during graceful rotation."""
-        try:
-            if file and os.path.exists(file):
-                marker = f"{file}.ready"
-                with open(marker, "w", encoding="utf-8") as mf:
-                    mf.write("ready\n")
-                logger.info(f"Marked raw FLV ready for modular remux: {file}")
-        except Exception as exc:
-            logger.error(f"Failed writing ready marker for {file}: {exc}")
+        # Remux is performed once by recorder.media after sealing the raw FLV.
+        logger.info(f"Skipping inner remux for {file}; handled once by unified media pipeline.")
+'''
+
+QUALITY_PATCH_SNIPPET = '''
+        # Patched by recorder.video_patch: prefer origin/or4 and block audio-only (ao)
+        _pref = ("origin", "or4", "uhd_60", "hd_60", "hd", "sd", "ld")
+        for _q in _pref:
+            if isinstance(data, dict) and _q in data and _q != "ao":
+                _main = (data.get(_q) or {}).get("main") or {}
+                _flv = _main.get("flv") or _main.get("hls")
+                if _flv:
+                    return _flv
 '''
 
 
-def patch_video_management(base: Path) -> None:
+def patch_video_management(base_dir: str = "tiktok-live-recorder") -> None:
     targets = [
-        base / "src" / "utils" / "video_management.py",
-        base / "src" / "core" / "video_management.py",
+        os.path.join(base_dir, "src", "utils", "video_management.py"),
+        os.path.join(base_dir, "src", "core", "video_management.py"),
     ]
-    patched_any = False
-    for t in targets:
-        if t.parent.is_dir():
-            t.write_text(VIDEO_MANAGEMENT_CODE, encoding="utf-8")
-            print(f"[video_patch] Patched {t}")
-            patched_any = True
-    if not patched_any:
-        print("[video_patch] WARNING: No video_management.py target directory found.")
+    for path in targets:
+        if os.path.isdir(os.path.dirname(path)):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(VIDEO_MANAGEMENT_NOOP)
+            print(f"[video_patch] Patched no-op VideoManagement -> {path}", flush=True)
 
 
-def patch_quality_preference(base: Path) -> None:
-    """Guard upstream stream selection so origin/or4 is preferred and ao (audio-only) is avoided."""
-    candidates = list((base / "src").rglob("*.py"))
-    patched = 0
-    for pyf in candidates:
-        try:
-            text = pyf.read_text(encoding="utf-8")
-        except Exception:
-            continue
-        if "live_core_sdk_data" not in text and "flv_pull_url" not in text:
-            continue
-        original = text
-        # Ensure 'origin' and 'or4' are checked first and 'ao' is excluded if a quality list exists
-        if '"ao"' in text or "'ao'" in text:
-            text = text.replace('"ao",', "").replace("'ao',", "")
-        if '("origin",' not in text and "get('origin')" in text:
-            text = text.replace("get('origin')", "get('origin') or stream_data.get('or4')")
-        if text != original:
-            pyf.write_text(text, encoding="utf-8")
-            patched += 1
-            print(f"[video_patch] Guarded stream quality preference in {pyf}")
-    if patched == 0:
-        print("[video_patch] Upstream stream quality already uses default/origin selector (no risky rewrite needed).")
+def patch_stream_quality_guard(base_dir: str = "tiktok-live-recorder") -> None:
+    """Non-destructively prefer origin/or4 and skip audio-only (ao) if upstream matches."""
+    api_path = os.path.join(base_dir, "src", "core", "tiktok_api.py")
+    if not os.path.exists(api_path):
+        return
+    try:
+        with open(api_path, "r", encoding="utf-8") as f:
+            src = f.read()
+        if "Patched by recorder.video_patch" in src:
+            return
+        # Match typical upstream line: data = json.loads(...)['data'] inside get_live_url
+        pattern = r"(data\s*=\s*json\.loads\([^\n]+\)\[\s*['\"]data['\"]\s*\]\s*\n)"
+        if not re.search(pattern, src):
+            print("[video_patch] Upstream tiktok_api.py layout unchanged (origin default preserved).", flush=True)
+            return
+        patched = re.sub(pattern, r"\1" + QUALITY_PATCH_SNIPPET, src, count=1)
+        compile(patched, api_path, "exec")
+        with open(api_path, "w", encoding="utf-8") as f:
+            f.write(patched)
+        print("[video_patch] Applied origin/or4 quality guard (no ao) to tiktok_api.py", flush=True)
+    except Exception as exc:
+        print(f"[video_patch] Skipped quality guard safely: {exc}", flush=True)
 
 
 def main() -> None:
-    base = Path("tiktok-live-recorder")
-    if not base.is_dir():
-        print("[video_patch] tiktok-live-recorder directory not found; skipping.")
-        return
-    patch_video_management(base)
-    patch_quality_preference(base)
+    patch_video_management()
+    patch_stream_quality_guard()
 
 
 if __name__ == "__main__":

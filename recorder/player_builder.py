@@ -4,8 +4,6 @@ import json
 import os
 import re
 
-from recorder.config import PLAYER_MAX_BYTES, TEMPLATE_HTML_PATH
-
 EMOJI_MAP = {
     "[laughcry]": "😂", "[cry]": "😭", "[smile]": "😊", "[loveface]": "😍",
     "[angry]": "😡", "[scream]": "😱", "[weep]": "😢", "[tears]": "🥹",
@@ -13,6 +11,8 @@ EMOJI_MAP = {
     "[embarrassed]": "😅", "[shock]": "😲", "[thinking]": "🤔", "[clap]": "👏",
     "[thumbsup]": "👍", "[heart]": "❤️", "[fire]": "🔥", "[rose]": "🌹",
 }
+
+MAX_B64_PAYLOAD_BYTES = 540_000  # Keeps final TikTok_Player.html comfortably under 600 KB
 
 
 def clean_emojis(text: str) -> str:
@@ -22,6 +22,37 @@ def clean_emojis(text: str) -> str:
     return re.sub(r"\[[a-zA-Z0-9_]+\]", "😂", text)
 
 
+def parse_jsonl(jsonl_path: str | None) -> list[dict]:
+    events: list[dict] = []
+    if not jsonl_path or not os.path.exists(jsonl_path):
+        return events
+    with open(jsonl_path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                ev = json.loads(s)
+                if isinstance(ev, dict):
+                    events.append(ev)
+            except Exception:
+                continue
+    return events
+
+
+def parse_json_array(json_path: str | None) -> list[dict]:
+    if not json_path or not os.path.exists(json_path):
+        return []
+    try:
+        with open(json_path, "r", encoding="utf-8", errors="ignore") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, list):
+            return [e for e in loaded if isinstance(e, dict)]
+    except Exception:
+        pass
+    return []
+
+
 def parse_srt(srt_path: str | None) -> list[dict]:
     events: list[dict] = []
     if not srt_path or not os.path.exists(srt_path):
@@ -29,11 +60,14 @@ def parse_srt(srt_path: str | None) -> list[dict]:
     with open(srt_path, "r", encoding="utf-8", errors="ignore") as f:
         content = f.read()
     for block in re.split(r"\n\s*\n", content.strip()):
-        lines = [ln.strip() for ln in block.strip().splitlines() if ln.strip()]
+        lines = [l.strip() for l in block.strip().splitlines() if l.strip()]
         if len(lines) >= 3 and "-->" in lines[1]:
             t_part = lines[1].split("-->")[0].strip().split(",")[0]
             parts = t_part.split(":")
-            sec = int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2]) if len(parts) == 3 else 0
+            try:
+                sec = int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2]) if len(parts) == 3 else 0
+            except Exception:
+                sec = 0
             msg = " ".join(lines[2:])
             m = re.match(r"^\[(.*?)\]:\s*(.*)$", msg)
             u, c = (m.group(1), m.group(2)) if m else ("User", msg)
@@ -49,48 +83,26 @@ def parse_ass(ass_path: str | None) -> list[dict]:
         return events
     with open(ass_path, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
-            if line.startswith("Dialogue:"):
-                parts = line.split(",", 9)
-                if len(parts) >= 10:
-                    st = parts[1].strip().split(".")[0]
-                    p = st.split(":")
-                    sec = int(p[0]) * 3600 + int(p[1]) * 60 + int(p[2]) if len(p) == 3 else 0
-                    txt = re.sub(r"\{.*?\}", "", parts[9]).strip()
-                    if ":" in txt:
-                        u, c = txt.split(":", 1)
-                    else:
-                        u, c = "User", txt
-                    tp = "gift" if "🎁" in c else "chat"
-                    events.append({"t": sec, "type": tp, "u": u.strip(), "c": clean_emojis(c.strip())})
-    return events
-
-
-def read_events_file(path: str | None) -> list[dict]:
-    """Read either JSONL (append-only lines) or legacy JSON array."""
-    if not path or not os.path.exists(path):
-        return []
-    events: list[dict] = []
-    try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            head = f.read(64).lstrip()
-            f.seek(0)
-            if head.startswith("["):
-                loaded = json.load(f)
-                if isinstance(loaded, list):
-                    events = [e for e in loaded if isinstance(e, dict)]
+            if not line.startswith("Dialogue:"):
+                continue
+            parts = line.split(",", 9)
+            if len(parts) < 10:
+                continue
+            st = parts[1].strip().split(".")[0]
+            p = st.split(":")
+            try:
+                sec = int(p[0]) * 3600 + int(p[1]) * 60 + int(p[2]) if len(p) == 3 else 0
+            except Exception:
+                sec = 0
+            txt = re.sub(r"\{.*?\}", "", parts[9]).strip()
+            if ":" in txt:
+                u, c = txt.split(":", 1)
             else:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                        if isinstance(obj, dict):
-                            events.append(obj)
-                    except Exception:
-                        continue
-    except Exception:
-        return []
+                u, c = "User", txt
+            tp = "gift" if "🎁" in c else "chat"
+            c_clean = clean_emojis(c.strip())
+            if c_clean:
+                events.append({"t": sec, "type": tp, "u": u.strip(), "c": c_clean})
     return events
 
 
@@ -100,10 +112,10 @@ def load_and_merge_events(
     srt_path: str | None = None,
     ass_path: str | None = None,
 ) -> list[dict]:
-    """Use JSONL/JSON as authoritative base and merge ONLY missing chat lines from SRT (multiset subtraction)."""
-    base_events = read_events_file(jsonl_path) if (jsonl_path and os.path.exists(jsonl_path)) else []
+    """Use JSONL/JSON as primary base and merge ONLY missing messages from SRT (no max-count replacement)."""
+    base_events = parse_jsonl(jsonl_path) if (jsonl_path and os.path.exists(jsonl_path)) else []
     if not base_events and json_path and os.path.exists(json_path):
-        base_events = read_events_file(json_path)
+        base_events = parse_json_array(json_path)
 
     srt_events = parse_srt(srt_path) if srt_path else []
     extra_chats = srt_events if srt_events else (parse_ass(ass_path) if ass_path else [])
@@ -117,8 +129,6 @@ def load_and_merge_events(
     extra_counts: dict[tuple[int, str, str], int] = {}
     merged = list(base_events)
     for ev in extra_chats:
-        if not isinstance(ev, dict):
-            continue
         k = (int(ev.get("t", 0)), str(ev.get("u", "")).strip(), str(ev.get("c", "")).strip())
         extra_counts[k] = extra_counts.get(k, 0) + 1
         if extra_counts[k] > base_counts.get(k, 0):
@@ -128,147 +138,89 @@ def load_and_merge_events(
     return merged
 
 
-def compact_events(events: list[dict], max_chat: int = 18000) -> list[dict]:
-    cleaned: list[dict] = []
+def compact_events_to_tuples(events: list[dict]) -> list[list]:
+    """Encode events as compact arrays: 0=chat, 1=gift, 2=stats, 3=pk."""
+    rows: list[list] = []
     last_stat_t = -999
     cur_v, cur_l, cur_sup = "", "", []
     for ev in events:
         tp = ev.get("type", "chat")
-        t = int(ev.get("t", 0))
+        t = max(0, int(ev.get("t", 0)))
         if tp == "stats":
             if ev.get("v"):
                 cur_v = str(ev["v"])
             if ev.get("l"):
                 cur_l = str(ev["l"])
             if ev.get("sup"):
-                cur_sup = [str(s) for s in ev["sup"][:4] if s]
+                cur_sup = [str(s)[:24] for s in ev["sup"][:4] if s]
             if t - last_stat_t >= 10:
                 last_stat_t = t
-                st: dict = {"t": t, "type": "stats"}
-                if cur_v:
-                    st["v"] = cur_v
-                if cur_l:
-                    st["l"] = cur_l
-                if cur_sup:
-                    st["sup"] = cur_sup
-                cleaned.append(st)
+                rows.append([t, 2, cur_v, cur_l, cur_sup])
         elif tp == "pk":
-            cleaned.append({"t": t, "type": "pk", "l": int(ev.get("l", 0)), "r": int(ev.get("r", 0))})
-        elif tp in ("chat", "gift"):
+            rows.append([t, 3, int(ev.get("l", 0)), int(ev.get("r", 0))])
+        elif tp == "gift":
+            u = str(ev.get("u", "User"))[:28]
+            c = clean_emojis(str(ev.get("c", "")))[:160]
+            d = int(ev.get("d", 0) or 0)
+            if c:
+                rows.append([t, 1, u, c, d])
+        elif tp == "chat":
             u = str(ev.get("u", "User"))[:28]
             c = clean_emojis(str(ev.get("c", "")))[:160]
             if c:
-                item: dict = {"t": t, "type": tp, "u": u, "c": c}
-                if ev.get("d"):
-                    item["d"] = int(ev["d"])
-                cleaned.append(item)
-    cleaned.sort(key=lambda x: x["t"])
-    if max_chat > 0:
-        chat_count = sum(1 for e in cleaned if e["type"] == "chat")
-        if chat_count > max_chat:
-            keep_every = max(2, (chat_count + max_chat - 1) // max_chat)
-            idx = 0
-            thinned = []
-            for e in cleaned:
-                if e["type"] != "chat":
-                    thinned.append(e)
-                else:
-                    if idx % keep_every == 0:
-                        thinned.append(e)
-                    idx += 1
-            cleaned = thinned
-    return cleaned
+                rows.append([t, 0, u, c])
+    rows.sort(key=lambda x: x[0])
+    return rows
 
 
-def pack_events_compact_arrays(events: list[dict]) -> list[list]:
-    """Encode events into compact arrays: 0=chat, 1=gift, 2=stats, 3=pk."""
-    out: list[list] = []
-    for ev in events:
-        tp = ev.get("type", "chat")
-        t = int(ev.get("t", 0))
-        if tp == "chat":
-            out.append([t, 0, ev.get("u", "User"), ev.get("c", "")])
-        elif tp == "gift":
-            d = int(ev.get("d", 0) or 0)
-            if d:
-                out.append([t, 1, ev.get("u", "User"), ev.get("c", ""), d])
-            else:
-                out.append([t, 1, ev.get("u", "User"), ev.get("c", "")])
-        elif tp == "stats":
-            out.append([t, 2, ev.get("v", ""), ev.get("l", ""), ev.get("sup", [])])
-        elif tp == "pk":
-            out.append([t, 3, int(ev.get("l", 0)), int(ev.get("r", 0))])
-    return out
-
-
-def _thin_packed_chat(packed_parts: list[dict], keep_ratio: float) -> list[dict]:
-    """Thin only chat entries (type 0) proportionally while keeping 100% of gifts, stats, and PK."""
+def _thin_chat_rows(rows: list[list], keep_ratio: float) -> list[list]:
     if keep_ratio >= 0.999:
-        return packed_parts
-    out_parts = []
-    for pt in packed_parts:
-        acc = 0.0
-        kept = []
-        for ev in pt["e"]:
-            if ev[1] != 0:
-                kept.append(ev)
-            else:
-                acc += keep_ratio
-                if acc >= 1.0:
-                    acc -= 1.0
-                    kept.append(ev)
-        out_parts.append({"p": pt["p"], "v": pt["v"], "th": pt["th"], "e": kept})
-    return out_parts
+        return rows
+    chat_indices = [i for i, r in enumerate(rows) if r[1] == 0]
+    if not chat_indices:
+        return rows
+    target = max(1, int(len(chat_indices) * keep_ratio))
+    step = len(chat_indices) / float(target)
+    kept_chat_idx = {chat_indices[min(len(chat_indices) - 1, int(k * step))] for k in range(target)}
+    return [r for i, r in enumerate(rows) if r[1] != 0 or i in kept_chat_idx]
 
 
-def build_unified_html(parts: list[dict], out_html_path: str, max_bytes: int = PLAYER_MAX_BYTES) -> int:
-    """Build single self-contained offline HTML player with Gzip+Base64 compact playlist (<600 KB)."""
-    template = TEMPLATE_HTML_PATH.read_text(encoding="utf-8")
-    if not parts:
-        parts = [{"part": 1, "video_url": "", "thumb_url": "", "events": []}]
-
-    per_part_cap = max(4000, 18000 // max(1, len(parts)))
-    packed_base = []
+def encode_playlist_gzip_b64(parts: list[dict], max_b64_bytes: int = MAX_B64_PAYLOAD_BYTES) -> str:
+    """Pack unified playlist with zero Part-0 duplication into Gzip+Base64 under budget."""
+    normalized = []
     for idx, pt in enumerate(parts):
-        evs = compact_events(pt.get("events") or [], max_chat=per_part_cap)
-        packed_base.append({
-            "p": int(pt.get("part", idx + 1)),
-            "v": str(pt.get("video_url") or ""),
-            "th": str(pt.get("thumb_url") or ""),
-            "e": pack_events_compact_arrays(evs),
+        raw_evs = pt.get("events") or []
+        tuples = raw_evs if (raw_evs and isinstance(raw_evs[0], list)) else compact_events_to_tuples(raw_evs)
+        normalized.append({
+            "part": idx + 1,
+            "video_url": str(pt.get("video_url") or ""),
+            "thumb_url": str(pt.get("thumb_url") or ""),
+            "events": tuples,
         })
 
-    first_video = packed_base[0]["v"].replace("</", "<\\/")
-    first_thumb = packed_base[0]["th"].replace("</", "<\\/")
-
-    ratio = 1.0
-    rendered = ""
+    keep_ratio = 1.0
+    b64_str = ""
     for _ in range(10):
-        candidate = _thin_packed_chat(packed_base, ratio)
-        raw_json = json.dumps(candidate, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
-        gz_bytes = gzip.compress(raw_json.encode("utf-8"), compresslevel=9)
-        b64_payload = base64.b64encode(gz_bytes).decode("ascii")
-        rendered = (
-            template
-            .replace("__FIRST_VIDEO_URL__", first_video)
-            .replace("__FIRST_THUMB_URL__", first_thumb)
-            .replace("__PLAYLIST_GZIP_B64__", b64_payload)
-        )
-        size_bytes = len(rendered.encode("utf-8"))
-        if size_bytes <= max_bytes or ratio <= 0.08:
+        payload = {
+            "v": 2,
+            "parts": [
+                {
+                    "part": p["part"],
+                    "video_url": p["video_url"],
+                    "thumb_url": p["thumb_url"],
+                    "events": _thin_chat_rows(p["events"], keep_ratio),
+                }
+                for p in normalized
+            ],
+        }
+        raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        gz = gzip.compress(raw_json, compresslevel=9)
+        b64_str = base64.b64encode(gz).decode("ascii")
+        if len(b64_str) <= max_b64_bytes or keep_ratio <= 0.12:
             break
-        overhead = len(template.encode("utf-8")) + 2048
-        avail = max(40_000, max_bytes - overhead)
-        cur_payload = max(1, size_bytes - overhead)
-        ratio = max(0.08, ratio * (avail / cur_payload) * 0.90)
-
-    tmp_path = f"{out_html_path}.{os.getpid()}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(rendered)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp_path, out_html_path)
-    return os.path.getsize(out_html_path)
+        ratio_est = (max_b64_bytes / float(len(b64_str))) * 0.88
+        keep_ratio = max(0.10, min(keep_ratio * 0.72, keep_ratio * ratio_est))
+    return b64_str
 
 
 def write_ass(events: list[dict], ass_path: str) -> None:
@@ -282,18 +234,44 @@ def write_ass(events: list[dict], ass_path: str) -> None:
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
-    tmp_ass = f"{ass_path}.{os.getpid()}.tmp"
-    with open(tmp_ass, "w", encoding="utf-8-sig") as f:
+    tmp = f"{ass_path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8-sig") as f:
         f.write(hdr)
         for ev in events:
             if ev.get("type") in ("chat", "gift"):
-                s = max(0, int(ev["t"]))
+                s = max(0, int(ev.get("t", 0)))
                 e = s + 2
                 st = f"{s // 3600}:{(s % 3600) // 60:02d}:{s % 60:02d}.00"
                 et = f"{e // 3600}:{(e % 3600) // 60:02d}:{e % 60:02d}.00"
                 u = str(ev.get("u", "User")).replace(",", " ").replace("{", "").replace("}", "")
                 c = clean_emojis(ev.get("c", "")).replace("\n", " ").replace("{", "").replace("}", "")
                 f.write(
-                    "Dialogue: 0," + st + "," + et + ",TikTokChat,,0,0,0,,{\\c&H0080FFFF&}" + u + ": {\\c&H00FFFFFF&}" + c + "\n"
+                    f"Dialogue: 0,{st},{et},TikTokChat,,0,0,0,,{{\\c&H0080FFFF&}}{u}: {{\\c&H00FFFFFF&}}{c}\n"
                 )
-    os.replace(tmp_ass, ass_path)
+    os.replace(tmp, ass_path)
+
+
+def build_html(parts: list[dict], out_html_path: str, template_path: str | None = None) -> int:
+    if not parts:
+        return 0
+    if template_path is None:
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        template_path = os.path.join(repo_root, "templates", "player_template.html")
+    with open(template_path, "r", encoding="utf-8") as tf:
+        tpl = tf.read()
+
+    p0 = parts[0]
+    safe_video_url = str(p0.get("video_url") or "").replace("</", "<\\/")
+    safe_thumb_url = str(p0.get("thumb_url") or "").replace("</", "<\\/")
+    b64_gz = encode_playlist_gzip_b64(parts).replace("</", "<\\/")
+
+    out = (
+        tpl.replace("__VIDEO_URL__", safe_video_url)
+        .replace("__THUMB_URL__", safe_thumb_url)
+        .replace("__COMPRESSED_B64__", b64_gz)
+    )
+    tmp = f"{out_html_path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(out)
+    os.replace(tmp, out_html_path)
+    return os.path.getsize(out_html_path)
