@@ -106,18 +106,43 @@ def write_upstream_cookies_json(sid: str, idc: str) -> None:
         pass
 
 
-def load_known_circle(path: str = "known_circle.json") -> list[str]:
-    if not os.path.exists(path):
-        return []
+def _resolve_known_circle_path(path: str | None = None) -> str | None:
+    candidates = []
+    if path:
+        candidates.append(path)
+    pkg_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates.append(os.path.join(pkg_dir, "known_circle.json"))
+    candidates.append(os.path.abspath("known_circle.json"))
+    for p in candidates:
+        if p and os.path.exists(p):
+            return p
+    return None
+
+
+def load_known_circle_config(path: str | None = None) -> tuple[list[str], dict[str, str]]:
+    resolved = _resolve_known_circle_path(path)
+    if not resolved:
+        return [], {}
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(resolved, "r", encoding="utf-8") as f:
             data = json.load(f)
-        hosts = data.get("hosts", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
-        cleaned = []
-        for h in hosts:
+        hosts_raw = data.get("hosts", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        cleaned: list[str] = []
+        for h in hosts_raw:
             u = str(h or "").strip().lstrip("@").lower()
             if u and u not in CORE_TARGETS and re.fullmatch(r"[a-z0-9._]{2,35}", u) and u not in cleaned:
                 cleaned.append(u)
-        return cleaned
+        preset_uids: dict[str, str] = {}
+        if isinstance(data, dict):
+            t_name = str(data.get("target") or CORE_TARGETS[0]).strip().lstrip("@").lower()
+            t_uid = str(data.get("target_user_id") or "").strip()
+            if t_name and t_uid.isdigit() and len(t_uid) >= 6:
+                preset_uids[t_name] = t_uid
+        return cleaned, preset_uids
     except Exception:
-        return []
+        return [], {}
+
+
+def load_known_circle(path: str | None = None) -> list[str]:
+    hosts, _ = load_known_circle_config(path)
+    return hosts

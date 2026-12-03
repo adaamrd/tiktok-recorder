@@ -1,9 +1,8 @@
-import json
 import re
 import threading
 import time
 
-from recorder.config import CORE_TARGETS, load_known_circle
+from recorder.config import CORE_TARGETS, load_known_circle_config
 
 LINKMIC_KEYS = (
     "link_mic",
@@ -74,6 +73,18 @@ def extract_linkmic_guest_identities(room: dict) -> tuple[set[str], set[str]]:
     return unique_ids, user_ids
 
 
+def _has_linkmic_signal(room: dict) -> bool:
+    if not isinstance(room, dict):
+        return False
+    for key in LINKMIC_KEYS:
+        val = room.get(key)
+        if isinstance(val, dict) and val:
+            return True
+        if isinstance(val, list) and val:
+            return True
+    return bool(room.get("with_linkmic") or room.get("linkmic_display_type"))
+
+
 class GuestHunter:
     def __init__(
         self,
@@ -91,10 +102,12 @@ class GuestHunter:
         self.on_guest_detected = on_guest_detected
         self.on_guest_departed = on_guest_departed
 
-        self.known_circle: set[str] = set(load_known_circle())
-        self.active_guest_hosts: dict[str, str] = {}   # host -> target_user
+        circle_hosts, preset_uids = load_known_circle_config()
+        self.known_circle: set[str] = set(circle_hosts)
+        self.active_guest_hosts: dict[str, str] = {}   # currently active host -> target_user
+        self.guest_labels: dict[str, str] = {}         # persistent host -> target_user (retained for post-departure uploads)
         self.guest_miss_count: dict[str, int] = {}
-        self.target_user_ids: dict[str, str] = {}      # unique_id -> numeric user_id
+        self.target_user_ids: dict[str, str] = dict(preset_uids)
         self._lock = threading.Lock()
 
         self.stats = {
@@ -102,7 +115,7 @@ class GuestHunter:
             "valid_scans": 0,
             "rooms": 0,
             "guests": 0,
-            "uid_resolved": False,
+            "uid_resolved": bool(preset_uids),
             "last_err": "",
         }
 
@@ -118,7 +131,7 @@ class GuestHunter:
 
     def get_host_target(self, host: str) -> str | None:
         with self._lock:
-            return self.active_guest_hosts.get(host)
+            return self.active_guest_hosts.get(host) or self.guest_labels.get(host)
 
     def _base_params(self, extra: dict | None = None) -> dict:
         p = {"aid": "1988", "app_name": "tiktok_web", "device_platform": "web_pc"}
@@ -132,7 +145,6 @@ class GuestHunter:
         for target in CORE_TARGETS:
             if target in self.target_user_ids:
                 continue
-            # 1) Try live user room API (fast & returns user.id)
             try:
                 r = sess.get(
                     "https://www.tiktok.com/api-live/user/room/",
@@ -149,7 +161,6 @@ class GuestHunter:
                         continue
             except Exception:
                 pass
-            # 2) Fallback: public profile page JSON
             try:
                 r = sess.get(f"https://www.tiktok.com/@{target}")
                 if r.status_code == 200 and r.text:
@@ -171,6 +182,22 @@ class GuestHunter:
                 return target
         return None
 
+    def _fetch_room_info(self, sess, room_id: str) -> dict | None:
+        """Fetch full /webcast/room/info/ payload (deliberately omitting anchor_id)."""
+        if not room_id or room_id == "0":
+            return None
+        try:
+            rr = sess.get(
+                "https://webcast.tiktok.com/webcast/room/info/",
+                params=self._base_params({"room_id": room_id}),
+            )
+            if rr.status_code != 200 or not rr.content:
+                return None
+            room_data = rr.json().get("data")
+            return room_data if isinstance(room_data, dict) else None
+        except Exception:
+            return None
+
     def _check_host_room_direct(self, sess, host: str) -> tuple[bool, str | None]:
         """Returns (confirmed_checked, matched_target_or_None). Never treats errors as departure."""
         try:
@@ -188,16 +215,9 @@ class GuestHunter:
             status = live_room.get("status")
             room_id = str(live_room.get("roomId") or (data.get("user") or {}).get("roomId") or "").strip()
             if status != 2 or not room_id or room_id == "0":
-                # Confirmed host is offline
                 return True, None
-            rr = sess.get(
-                "https://webcast.tiktok.com/webcast/room/info/",
-                params=self._base_params({"room_id": room_id}),
-            )
-            if rr.status_code != 200 or not rr.content:
-                return False, None
-            room_data = rr.json().get("data")
-            if not isinstance(room_data, dict):
+            room_data = self._fetch_room_info(sess, room_id)
+            if not room_data:
                 return False, None
             return True, self._matches_target(room_data)
         except Exception:
@@ -231,6 +251,8 @@ class GuestHunter:
                 detected_now: dict[str, str] = {}
                 confirmed_hosts_checked: set[str] = set()
                 non_empty_feed_hits = 0
+                deep_probe_candidates: list[tuple[str, str]] = []
+                seen_deep: set[str] = set()
 
                 try:
                     with cf_requests.Session(
@@ -280,8 +302,23 @@ class GuestHunter:
                                     matched = self._matches_target(room)
                                     if matched:
                                         detected_now[host_id] = matched
+                                    elif host_id not in seen_deep and _has_linkmic_signal(room):
+                                        rid = str(room.get("id_str") or room.get("id") or room.get("room_id") or "").strip()
+                                        if rid.isdigit() and rid != "0":
+                                            seen_deep.add(host_id)
+                                            deep_probe_candidates.append((host_id, rid))
                             except Exception as exc:
                                 self.stats["last_err"] = type(exc).__name__
+
+                        # 1b) Deep /webcast/room/info/ inspection for LinkMic-active feed rooms
+                        for host_id, rid in deep_probe_candidates[:10]:
+                            if self.is_global_stop() or host_id in detected_now:
+                                continue
+                            full_room = self._fetch_room_info(sess, rid)
+                            if full_room:
+                                matched = self._matches_target(full_room)
+                                if matched:
+                                    detected_now[host_id] = matched
 
                         # 2) Direct LinkMic check for known_circle + currently tracked guest hosts
                         with self._lock:
@@ -303,6 +340,7 @@ class GuestHunter:
                             with self._lock:
                                 is_new = host_id not in self.active_guest_hosts
                                 self.active_guest_hosts[host_id] = t_user
+                                self.guest_labels[host_id] = t_user
                                 self.known_circle.add(host_id)
                                 self.guest_miss_count[host_id] = 0
                             if is_new:
@@ -317,7 +355,6 @@ class GuestHunter:
                             for gh in tracked:
                                 if gh in detected_now:
                                     continue
-                                # Only count a miss if this host was confirmed checked (via direct room/info or non-empty feed)
                                 if gh not in confirmed_hosts_checked and non_empty_feed_hits == 0:
                                     continue
                                 with self._lock:

@@ -186,33 +186,30 @@ def _thin_chat_rows(rows: list[list], keep_ratio: float) -> list[list]:
 
 
 def encode_playlist_gzip_b64(parts: list[dict], max_b64_bytes: int = MAX_B64_PAYLOAD_BYTES) -> str:
-    """Pack unified playlist with zero Part-0 duplication into Gzip+Base64 under budget."""
+    """Pack unified playlist with zero Part-0 duplication into Gzip+Base64 matching templates/player.html schema."""
     normalized = []
     for idx, pt in enumerate(parts):
         raw_evs = pt.get("events") or []
         tuples = raw_evs if (raw_evs and isinstance(raw_evs[0], list)) else compact_events_to_tuples(raw_evs)
         normalized.append({
-            "part": idx + 1,
-            "video_url": str(pt.get("video_url") or ""),
-            "thumb_url": str(pt.get("thumb_url") or ""),
-            "events": tuples,
+            "p": idx + 1,
+            "v": str(pt.get("video_url") or ""),
+            "th": str(pt.get("thumb_url") or ""),
+            "e": tuples,
         })
 
     keep_ratio = 1.0
     b64_str = ""
     for _ in range(10):
-        payload = {
-            "v": 2,
-            "parts": [
-                {
-                    "part": p["part"],
-                    "video_url": p["video_url"],
-                    "thumb_url": p["thumb_url"],
-                    "events": _thin_chat_rows(p["events"], keep_ratio),
-                }
-                for p in normalized
-            ],
-        }
+        payload = [
+            {
+                "p": p["p"],
+                "v": p["v"],
+                "th": p["th"],
+                "e": _thin_chat_rows(p["e"], keep_ratio),
+            }
+            for p in normalized
+        ]
         raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         gz = gzip.compress(raw_json, compresslevel=9)
         b64_str = base64.b64encode(gz).decode("ascii")
@@ -251,13 +248,22 @@ def write_ass(events: list[dict], ass_path: str) -> None:
     os.replace(tmp, ass_path)
 
 
+def _resolve_template_path(template_path: str | None = None) -> str:
+    if template_path and os.path.exists(template_path):
+        return template_path
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for fname in ("player.html", "player_template.html"):
+        cand = os.path.join(repo_root, "templates", fname)
+        if os.path.exists(cand):
+            return cand
+    return os.path.join(repo_root, "templates", "player.html")
+
+
 def build_html(parts: list[dict], out_html_path: str, template_path: str | None = None) -> int:
     if not parts:
         return 0
-    if template_path is None:
-        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        template_path = os.path.join(repo_root, "templates", "player_template.html")
-    with open(template_path, "r", encoding="utf-8") as tf:
+    resolved_tpl = _resolve_template_path(template_path)
+    with open(resolved_tpl, "r", encoding="utf-8") as tf:
         tpl = tf.read()
 
     p0 = parts[0]
@@ -266,7 +272,10 @@ def build_html(parts: list[dict], out_html_path: str, template_path: str | None 
     b64_gz = encode_playlist_gzip_b64(parts).replace("</", "<\\/")
 
     out = (
-        tpl.replace("__VIDEO_URL__", safe_video_url)
+        tpl.replace("__FIRST_VIDEO_URL__", safe_video_url)
+        .replace("__FIRST_THUMB_URL__", safe_thumb_url)
+        .replace("__PLAYLIST_GZIP_B64__", b64_gz)
+        .replace("__VIDEO_URL__", safe_video_url)
         .replace("__THUMB_URL__", safe_thumb_url)
         .replace("__COMPRESSED_B64__", b64_gz)
     )

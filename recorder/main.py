@@ -53,7 +53,6 @@ def _is_file_open_by_pid(pid: int | None, filepath: str) -> bool:
                 continue
     except Exception:
         pass
-    # Also check direct child processes of uv wrapper
     try:
         for p_entry in os.listdir("/proc"):
             if not p_entry.isdigit():
@@ -141,7 +140,6 @@ def main() -> None:
     def is_global_stop() -> bool:
         return stop_requested
 
-    # FLUSH_ONLY mode (safety step after main run)
     if os.environ.get("FLUSH_ONLY") == "1":
         rm = ReleaseManager(state, state_lock, guest_hunter=None)
         ok = True
@@ -233,7 +231,6 @@ def main() -> None:
             proc = st.get("proc")
         graceful_stop(proc)
         seal_and_detach_active(st)
-        # Immediately upload every recorded file for this guest host (never skip!)
         for bp in collect_pending_bases(st["dir"]):
             if release_mgr:
                 release_mgr.async_upload_stream(host, bp)
@@ -261,6 +258,8 @@ def main() -> None:
         u_dir = st["dir"]
         if not st["stopped"] and (st["proc"] is None or st["proc"].poll() is not None) and not stop_requested:
             st["proc"] = spawn_recorder_proc(u, u_dir)
+
+        proc_pid = st["proc"].pid if (st["proc"] and st["proc"].poll() is None) else None
 
         flvs = [
             f for f in glob.glob(os.path.join(u_dir, "*_flv.mp4"))
@@ -290,16 +289,13 @@ def main() -> None:
                     st["last_size"] = cur_size
                     st["last_growth"] = time.time()
 
-                proc_pid = st["proc"].pid if (st["proc"] and st["proc"].poll() is None) else None
                 still_open = _is_file_open_by_pid(proc_pid, latest_flv)
                 idle_sec = time.time() - st["last_growth"]
 
-                # Case A: Stream finished naturally (recorder closed the FLV file)
                 if not still_open and cur_size > MIN_VIDEO_BYTES and idle_sec > 6:
                     finished_flv = seal_and_detach_active(st)
                     if finished_flv:
                         release_mgr.async_upload_stream(u, finished_flv[:-8])
-                # Case B: Approaching GitHub 2 GB asset limit (1.85 GB) or hard stall
                 elif cur_size >= SPLIT_SIZE_BYTES or (cur_size > MIN_VIDEO_BYTES and idle_sec > STALL_TIMEOUT_SEC):
                     graceful_stop(st["proc"])
                     finished_flv = seal_and_detach_active(st)
@@ -308,11 +304,18 @@ def main() -> None:
                     if not st["stopped"] and not stop_requested:
                         st["proc"] = spawn_recorder_proc(u, u_dir)
 
-        # Pick up any retired/orphan pending files safely
+        now_ts = time.time()
         for bp in collect_pending_bases(u_dir):
             raw_f = bp + "_flv.mp4"
+            mp4_f = bp + ".mp4"
             if raw_f == st.get("active_flv"):
                 continue
+            if os.path.exists(raw_f):
+                if _is_file_open_by_pid(proc_pid, raw_f) or (now_ts - os.path.getmtime(raw_f)) < 10:
+                    continue
+            elif os.path.exists(mp4_f):
+                if _is_file_open_by_pid(proc_pid, mp4_f) or (now_ts - os.path.getmtime(mp4_f)) < 6:
+                    continue
             release_mgr.async_upload_stream(u, bp)
 
     start_global = time.time()
@@ -339,7 +342,6 @@ def main() -> None:
 
     release_mgr.join_all(timeout_per_thread=600)
 
-    # Final synchronous flush
     for _ in range(2):
         pending = False
         for u in all_users:
