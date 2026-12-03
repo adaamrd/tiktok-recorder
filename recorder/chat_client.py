@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import threading
 import time
 
@@ -12,7 +13,8 @@ def fmt_srt_time(seconds: int) -> str:
 
 
 def inject_tiktok_live_cookies(client, cookie_jar: dict[str, str], sid: str, idc: str) -> None:
-    """Inject session_id, IDC, and cookies into TikTokLiveClient safely across versions."""
+    """Inject session_id, IDC, and cookies only when authenticated mode is explicitly requested."""
+    os.environ["WHITELIST_AUTHENTICATED_SESSION_ID_HOST"] = "api.eulerstream.com"
     web = getattr(client, "web", None)
     if web is None:
         return
@@ -34,7 +36,6 @@ def inject_tiktok_live_cookies(client, cookie_jar: dict[str, str], sid: str, idc
                 set_sid(sid)
             except Exception:
                 pass
-    # Apply cookie jar to underlying httpx client if exposed
     for target in (getattr(web, "cookies", None), getattr(getattr(web, "_httpx", None), "cookies", None)):
         if target is None:
             continue
@@ -83,11 +84,13 @@ def start_chat_thread(
 
     def run_loop() -> None:
         last_err_log = 0.0
+        use_auth = False
         while not should_stop():
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             client = TikTokLiveClient(unique_id=f"@{username}")
-            inject_tiktok_live_cookies(client, cookie_jar, sid, idc)
+            if use_auth and sid:
+                inject_tiktok_live_cookies(client, cookie_jar, sid, idc)
 
             @client.on(CommentEvent)
             async def on_comment(event: CommentEvent):
@@ -191,7 +194,7 @@ def start_chat_thread(
                 start_task = asyncio.create_task(client.start())
                 watch_task = asyncio.create_task(_watch_stop())
                 try:
-                    _, pending = await asyncio.wait(
+                    done, pending = await asyncio.wait(
                         {start_task, watch_task},
                         return_when=asyncio.FIRST_COMPLETED,
                     )
@@ -201,6 +204,10 @@ def start_chat_thread(
                             await p
                         except BaseException:
                             pass
+                    if start_task in done and not start_task.cancelled():
+                        exc = start_task.exception()
+                        if exc is not None:
+                            raise exc
                 finally:
                     if getattr(client, "connected", False):
                         try:
@@ -211,10 +218,18 @@ def start_chat_thread(
             try:
                 loop.run_until_complete(_run_session())
             except Exception as exc:
+                ename = type(exc).__name__
+                emsg = f"{ename} {exc}".lower()
+                if not use_auth and sid and any(k in emsg for k in ("age", "restricted", "login", "private", "4003110")):
+                    use_auth = True
+                    print(f"[chat:{username}] Stream requires login/age-gate ({ename}); switching to authenticated session.", flush=True)
+                elif use_auth and any(k in emsg for k in ("authenticated", "whitelist", "401", "403", "sign", "session")):
+                    use_auth = False
+                    print(f"[chat:{username}] Authenticated WS rejected ({ename}); falling back to public mode.", flush=True)
                 now = time.time()
                 if now - last_err_log > 120:
                     last_err_log = now
-                    print(f"[chat:{username}] reconnect ({type(exc).__name__})", flush=True)
+                    print(f"[chat:{username}] reconnect ({ename}, auth={use_auth})", flush=True)
             finally:
                 try:
                     pending = asyncio.all_tasks(loop)

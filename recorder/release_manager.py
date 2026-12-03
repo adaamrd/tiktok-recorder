@@ -5,7 +5,7 @@ import subprocess
 import threading
 import time
 import traceback
-from datetime import datetime, timezone
+from datetime import datetime
 
 from recorder.config import (
     ICONS,
@@ -15,7 +15,13 @@ from recorder.config import (
     SESSION_WINDOW_SEC,
     iraq_now_str,
 )
-from recorder.media import generate_sprite_sheet, remux_flv_to_mp4, strict_verify_mp4
+from recorder.media import (
+    find_raw_file,
+    generate_sprite_sheet,
+    remux_flv_to_mp4,
+    strict_verify_mp4,
+    strip_raw_suffix,
+)
 from recorder.player_builder import build_html, load_and_merge_events, write_ass
 
 
@@ -26,6 +32,17 @@ def _parse_iso_ts(iso_str: str | None) -> float:
         return datetime.fromisoformat(iso_str.replace("Z", "+00:00")).timestamp()
     except Exception:
         return 0.0
+
+
+def _read_guest_meta(u_dir: str) -> str | None:
+    meta_p = os.path.join(u_dir, ".guest_meta.json")
+    if not os.path.exists(meta_p):
+        return None
+    try:
+        with open(meta_p, "r", encoding="utf-8") as f:
+            return (json.load(f) or {}).get("guest_of") or None
+    except Exception:
+        return None
 
 
 def verify_remote_asset(tag: str, asset_name: str, expected_local_size: int) -> bool:
@@ -98,7 +115,7 @@ class ReleaseManager:
         self.guest_hunter = guest_hunter
         self.upload_lock = threading.Lock()
         self.upload_threads: list[threading.Thread] = []
-        self.session_tags: dict[str, tuple[str, float]] = {}  # user -> (tag, last_activity_ts)
+        self.session_tags: dict[str, tuple[str, float]] = {}
 
     def _clean_prefix(self, u: str, base_prefix: str) -> str:
         st = self.state[u]
@@ -218,8 +235,8 @@ class ReleaseManager:
             shutil.rmtree(pl_dir, ignore_errors=True)
         return parts
 
-    def _salvage_raw_flv(self, u: str, raw_flv: str) -> bool:
-        if not raw_flv or not os.path.exists(raw_flv) or os.path.getsize(raw_flv) < MIN_VIDEO_BYTES:
+    def _salvage_raw_file(self, u: str, raw_path: str) -> bool:
+        if not raw_path or not os.path.exists(raw_path) or os.path.getsize(raw_path) < MIN_VIDEO_BYTES:
             return False
         tag = self.get_or_reuse_session_tag(u)
         title_str = f"⚠️ نسخة خام احتياطية {u} ({iraq_now_str()})"
@@ -228,14 +245,15 @@ class ReleaseManager:
             return False
         self.session_tags[u] = (tag, time.time())
 
-        salvage_path = raw_flv.replace("_flv.mp4", "_RAW_BACKUP.flv")
+        base_p = strip_raw_suffix(raw_path) or os.path.splitext(raw_path)[0]
+        ext_bak = "_RAW_BACKUP.ts" if raw_path.endswith("_hls.ts") else "_RAW_BACKUP.flv"
+        salvage_path = base_p + ext_bak
         try:
-            shutil.copyfile(raw_flv, salvage_path)
+            shutil.copyfile(raw_path, salvage_path)
         except Exception:
-            salvage_path = raw_flv
+            salvage_path = raw_path
 
         ok = upload_asset_with_retry(tag, salvage_path, verify_size=True, retries=3)
-        base_p = raw_flv[:-8]
         if ok:
             side_ok = True
             for ext in (".jsonl", ".json", ".srt", ".ass"):
@@ -247,14 +265,14 @@ class ReleaseManager:
                 with self.state_lock:
                     if u in self.state:
                         self.state[u]["uploaded"].add(base_p)
-                for p in (salvage_path, raw_flv, base_p + ".jsonl", base_p + ".json", base_p + ".srt", base_p + ".ass"):
+                for p in (salvage_path, raw_path, base_p + ".jsonl", base_p + ".json", base_p + ".srt", base_p + ".ass"):
                     if p and os.path.exists(p):
                         try:
                             os.remove(p)
                         except Exception:
                             pass
                 return True
-        if salvage_path != raw_flv and os.path.exists(salvage_path):
+        if salvage_path != raw_path and os.path.exists(salvage_path):
             try:
                 os.remove(salvage_path)
             except Exception:
@@ -270,25 +288,24 @@ class ReleaseManager:
             if base_prefix in st["uploaded"] or clean_prefix in st["uploaded"]:
                 return True
 
-        raw_flv = base_prefix + "_flv.mp4"
+        raw_file = find_raw_file(base_prefix)
         mp4_orig = base_prefix + ".mp4"
 
-        # Single remux step (VideoManagement inside upstream is a no-op)
-        if os.path.exists(raw_flv) and (not os.path.exists(mp4_orig) or not strict_verify_mp4(raw_flv, mp4_orig)):
-            if not remux_flv_to_mp4(raw_flv, mp4_orig):
+        if raw_file and (not os.path.exists(mp4_orig) or not strict_verify_mp4(raw_file, mp4_orig)):
+            if not remux_flv_to_mp4(raw_file, mp4_orig):
                 if not (os.path.exists(mp4_orig) and strict_verify_mp4(None, mp4_orig)):
                     if os.path.exists(mp4_orig):
                         try:
                             os.remove(mp4_orig)
                         except Exception:
                             pass
-                    self._salvage_raw_flv(u, raw_flv)
+                    self._salvage_raw_file(u, raw_file)
                     return False
 
-        raw_ref = raw_flv if os.path.exists(raw_flv) else None
+        raw_ref = raw_file if (raw_file and os.path.exists(raw_file)) else None
         if not strict_verify_mp4(raw_ref, mp4_orig):
-            if os.path.exists(raw_flv):
-                self._salvage_raw_flv(u, raw_flv)
+            if raw_ref:
+                self._salvage_raw_file(u, raw_ref)
             return False
 
         for ext in (".mp4", ".jsonl", ".json", ".srt", ".ass"):
@@ -319,7 +336,7 @@ class ReleaseManager:
         playlist = self._build_unified_playlist(tag, u_dir, mp4_name, thumb_name, events)
         build_html(playlist, html_path)
 
-        target_guest = self.guest_hunter.get_host_target(u) if self.guest_hunter else None
+        target_guest = (self.guest_hunter.get_host_target(u) if self.guest_hunter else None) or _read_guest_meta(u_dir)
         now_iq = iraq_now_str()
         if target_guest:
             icon = ICONS.get(target_guest, "🟣")
@@ -331,17 +348,17 @@ class ReleaseManager:
         c_badge = self.guest_hunter.get_cookie_badge() if self.guest_hunter else "⚪ غير مضبوطة"
         scans = self.guest_hunter.stats["valid_scans"] if self.guest_hunter else 0
         uid_txt = "نعم" if (self.guest_hunter and self.guest_hunter.stats["uid_resolved"]) else "لا"
+        feed_note = " | ⚠️ feed محجوب 403 من IP السحابة" if (self.guest_hunter and self.guest_hunter.stats.get("feed_blocked")) else ""
         notes_str = (
             f"بث الحساب: `{u}` | توقيت العراق (UTC+3): `{now_iq}`\n"
             f"- 🛡️ **بوابة فحص الفيديو (ffprobe ≥90% مدة / ≥70% حجم):** تم الاجتياز\n"
-            f"- 🔑 **حالة صلاحية `TIKTOK_COOKIES`:** {c_badge} (جولات صالحة: `{scans}` | مطابقة `user_id`: `{uid_txt}`)"
+            f"- 🔑 **حالة صلاحية `TIKTOK_COOKIES`:** {c_badge} (جولات صالحة: `{scans}` | مطابقة `user_id`: `{uid_txt}`{feed_note})"
         )
 
         if not ensure_release(tag, title_str, notes_str):
             return False
         self.session_tags[u] = (tag, time.time())
 
-        # Skip re-uploading MP4 if already verified on GitHub (>=98%)
         mp4_ok = verify_remote_asset(tag, mp4_name, local_mp4_sz)
         if not mp4_ok:
             mp4_ok = upload_asset_with_retry(tag, mp4_path, verify_size=True, retries=3)
@@ -362,8 +379,7 @@ class ReleaseManager:
             st["uploaded"].add(clean_prefix)
             st["part_count"] = st.get("part_count", 0) + 1
 
-        # Cleanup ALL local files ONLY after 98%+ remote verification succeeded
-        for p in (mp4_path, raw_flv, jsonl_path, json_path, srt_path, ass_path, thumb_path, html_path):
+        for p in (mp4_path, raw_file, jsonl_path, json_path, srt_path, ass_path, thumb_path, html_path):
             if p and os.path.exists(p):
                 try:
                     os.remove(p)

@@ -1,4 +1,5 @@
 import glob
+import json
 import os
 import signal
 import subprocess
@@ -20,6 +21,7 @@ from recorder.config import (
     write_upstream_cookies_json,
 )
 from recorder.guest_hunter import GuestHunter
+from recorder.media import RAW_SUFFIXES, find_raw_file, is_raw_stream_file, strip_raw_suffix
 from recorder.release_manager import ReleaseManager
 
 stop_requested = False
@@ -77,7 +79,8 @@ def _is_file_open_by_pid(pid: int | None, filepath: str) -> bool:
 def spawn_recorder_proc(u: str, u_dir: str) -> subprocess.Popen:
     cmd = [
         os.path.expanduser("~/.local/bin/uv"), "run", "python", "src/main.py",
-        "-user", u, "-mode", "automatic", "-automatic_interval", "1", "-output", u_dir,
+        "-user", u, "-mode", "automatic", "-automatic_interval", "1",
+        "-no-update-check", "-output", u_dir,
     ]
     clean_env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "TIKTOK_COOKIES")}
     return subprocess.Popen(cmd, cwd="tiktok-live-recorder", env=clean_env, start_new_session=True)
@@ -117,12 +120,15 @@ def seal_and_detach_active(st: dict) -> str | None:
 
 def collect_pending_bases(u_dir: str) -> list[str]:
     bases = set()
-    for raw in glob.glob(os.path.join(u_dir, "*_flv.mp4")):
-        if os.path.exists(raw) and os.path.getsize(raw) > MIN_VIDEO_BYTES:
-            bases.add(raw[:-8])
+    for suf in RAW_SUFFIXES:
+        for raw in glob.glob(os.path.join(u_dir, f"*{suf}")):
+            if os.path.exists(raw) and os.path.getsize(raw) > MIN_VIDEO_BYTES:
+                bp = strip_raw_suffix(raw)
+                if bp:
+                    bases.add(bp)
     for mp4 in glob.glob(os.path.join(u_dir, "*.mp4")):
         if (
-            not mp4.endswith("_flv.mp4")
+            not is_raw_stream_file(mp4)
             and not mp4.endswith(".part.mp4")
             and os.path.exists(mp4)
             and os.path.getsize(mp4) > MIN_VIDEO_BYTES
@@ -171,6 +177,15 @@ def main() -> None:
     guest_hunter: GuestHunter | None = None
     release_mgr: ReleaseManager | None = None
 
+    def _persist_guest_meta(u_dir: str, guest_of: str | None) -> None:
+        if not guest_of:
+            return
+        try:
+            with open(os.path.join(u_dir, ".guest_meta.json"), "w", encoding="utf-8") as mf:
+                json.dump({"guest_of": guest_of}, mf)
+        except Exception:
+            pass
+
     def init_user_worker(u: str, guest_of: str | None = None) -> None:
         if stop_requested:
             return
@@ -181,6 +196,7 @@ def main() -> None:
             )
             if u in state:
                 st = state[u]
+                _persist_guest_meta(st["dir"], guest_of)
                 if st["stopped"] and not stop_requested:
                     if guest_of and active_guests >= MAX_CONCURRENT_GUESTS:
                         return
@@ -195,6 +211,7 @@ def main() -> None:
                 return
             u_dir = os.path.join(OUT_DIR, u)
             os.makedirs(u_dir, exist_ok=True)
+            _persist_guest_meta(u_dir, guest_of)
             st = {
                 "dir": u_dir,
                 "srt": None,
@@ -261,56 +278,63 @@ def main() -> None:
 
         proc_pid = st["proc"].pid if (st["proc"] and st["proc"].poll() is None) else None
 
-        flvs = [
-            f for f in glob.glob(os.path.join(u_dir, "*_flv.mp4"))
-            if f not in st["retired"] and os.path.exists(f)
-        ]
-        if flvs:
-            latest_flv = max(flvs, key=os.path.getmtime)
-            cur_size = os.path.getsize(latest_flv)
-            if latest_flv != st["active_flv"]:
-                prev_flv = seal_and_detach_active(st)
-                if prev_flv and os.path.exists(prev_flv) and os.path.getsize(prev_flv) > MIN_VIDEO_BYTES:
-                    release_mgr.async_upload_stream(u, prev_flv[:-8])
-                with st["lock"]:
-                    st["active_flv"] = latest_flv
-                    st["last_size"] = cur_size
-                    st["last_growth"] = time.time()
-                    base_name = latest_flv[:-8]
-                    st["srt"] = base_name + ".srt"
-                    st["jsonl"] = base_name + ".jsonl"
-                    st["start"] = time.time()
-                    st["cnt"] = 0
-                    if not os.path.exists(st["srt"]):
-                        with open(st["srt"], "w", encoding="utf-8") as f:
-                            f.write("")
+        raw_files = []
+        for suf in RAW_SUFFIXES:
+            for f in glob.glob(os.path.join(u_dir, f"*{suf}")):
+                if f not in st["retired"] and os.path.exists(f):
+                    raw_files.append(f)
+
+        if raw_files:
+            latest_raw = max(raw_files, key=os.path.getmtime)
+            cur_size = os.path.getsize(latest_raw)
+            if latest_raw != st["active_flv"]:
+                prev_raw = seal_and_detach_active(st)
+                if prev_raw and os.path.exists(prev_raw) and os.path.getsize(prev_raw) > MIN_VIDEO_BYTES:
+                    prev_bp = strip_raw_suffix(prev_raw)
+                    if prev_bp:
+                        release_mgr.async_upload_stream(u, prev_bp)
+                base_name = strip_raw_suffix(latest_raw)
+                if base_name:
+                    with st["lock"]:
+                        st["active_flv"] = latest_raw
+                        st["last_size"] = cur_size
+                        st["last_growth"] = time.time()
+                        st["srt"] = base_name + ".srt"
+                        st["jsonl"] = base_name + ".jsonl"
+                        st["start"] = time.time()
+                        st["cnt"] = 0
+                        if not os.path.exists(st["srt"]):
+                            with open(st["srt"], "w", encoding="utf-8") as f:
+                                f.write("")
             else:
                 if cur_size > st["last_size"]:
                     st["last_size"] = cur_size
                     st["last_growth"] = time.time()
 
-                still_open = _is_file_open_by_pid(proc_pid, latest_flv)
+                still_open = _is_file_open_by_pid(proc_pid, latest_raw)
                 idle_sec = time.time() - st["last_growth"]
 
                 if not still_open and cur_size > MIN_VIDEO_BYTES and idle_sec > 6:
-                    finished_flv = seal_and_detach_active(st)
-                    if finished_flv:
-                        release_mgr.async_upload_stream(u, finished_flv[:-8])
+                    finished_raw = seal_and_detach_active(st)
+                    fin_bp = strip_raw_suffix(finished_raw) if finished_raw else None
+                    if fin_bp:
+                        release_mgr.async_upload_stream(u, fin_bp)
                 elif cur_size >= SPLIT_SIZE_BYTES or (cur_size > MIN_VIDEO_BYTES and idle_sec > STALL_TIMEOUT_SEC):
                     graceful_stop(st["proc"])
-                    finished_flv = seal_and_detach_active(st)
-                    if finished_flv:
-                        release_mgr.async_upload_stream(u, finished_flv[:-8])
+                    finished_raw = seal_and_detach_active(st)
+                    fin_bp = strip_raw_suffix(finished_raw) if finished_raw else None
+                    if fin_bp:
+                        release_mgr.async_upload_stream(u, fin_bp)
                     if not st["stopped"] and not stop_requested:
                         st["proc"] = spawn_recorder_proc(u, u_dir)
 
         now_ts = time.time()
         for bp in collect_pending_bases(u_dir):
-            raw_f = bp + "_flv.mp4"
+            raw_f = find_raw_file(bp)
             mp4_f = bp + ".mp4"
-            if raw_f == st.get("active_flv"):
+            if raw_f and raw_f == st.get("active_flv"):
                 continue
-            if os.path.exists(raw_f):
+            if raw_f and os.path.exists(raw_f):
                 if _is_file_open_by_pid(proc_pid, raw_f) or (now_ts - os.path.getmtime(raw_f)) < 10:
                     continue
             elif os.path.exists(mp4_f):

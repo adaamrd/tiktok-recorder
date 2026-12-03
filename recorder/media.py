@@ -5,6 +5,26 @@ import subprocess
 from recorder.config import MIN_VIDEO_BYTES
 
 MIN_VALID_THUMB_BYTES = 20_000
+RAW_SUFFIXES = ("_flv.mp4", "_hls.ts")
+
+
+def is_raw_stream_file(path: str) -> bool:
+    return bool(path) and path.endswith(RAW_SUFFIXES)
+
+
+def strip_raw_suffix(path: str) -> str | None:
+    for suf in RAW_SUFFIXES:
+        if path.endswith(suf):
+            return path[:-len(suf)]
+    return None
+
+
+def find_raw_file(base_prefix: str) -> str | None:
+    for suf in RAW_SUFFIXES:
+        cand = base_prefix + suf
+        if os.path.exists(cand):
+            return cand
+    return None
 
 
 def ffprobe_info(path: str, timeout: int = 35) -> dict:
@@ -75,16 +95,16 @@ def strict_verify_mp4(raw_path: str | None, mp4_path: str) -> bool:
     return True
 
 
-def remux_flv_to_mp4(raw_flv: str, out_mp4: str, timeout: int = 900) -> bool:
-    """Single atomic remux to FastStart MP4 using only safe, non-destructive flags."""
-    if not raw_flv or not os.path.exists(raw_flv) or os.path.getsize(raw_flv) < MIN_VIDEO_BYTES:
+def remux_flv_to_mp4(raw_path: str, out_mp4: str, timeout: int = 900) -> bool:
+    """Single atomic remux (FLV or HLS TS) to FastStart MP4 using only safe, non-destructive flags."""
+    if not raw_path or not os.path.exists(raw_path) or os.path.getsize(raw_path) < MIN_VIDEO_BYTES:
         return False
     tmp_mp4 = f"{out_mp4}.{os.getpid()}.part.mp4"
     cmd = [
         "ffmpeg", "-y",
         "-fflags", "+genpts",
         "-abort_on", "empty_output_stream",
-        "-i", raw_flv,
+        "-i", raw_path,
         "-map", "0:v:0",
         "-map", "0:a:0?",
         "-c", "copy",
@@ -101,7 +121,7 @@ def remux_flv_to_mp4(raw_flv: str, out_mp4: str, timeout: int = 900) -> bool:
             stderr=subprocess.PIPE,
             text=True,
         )
-        if res.returncode == 0 and strict_verify_mp4(raw_flv, tmp_mp4):
+        if res.returncode == 0 and strict_verify_mp4(raw_path, tmp_mp4):
             os.replace(tmp_mp4, out_mp4)
             return True
         err_tail = (res.stderr or "").strip().splitlines()[-3:]
@@ -162,7 +182,6 @@ def generate_sprite_sheet(mp4_path: str, out_jpg: str, timeout: int = 180) -> bo
     if _run(["-skip_frame", "nokey"], timeout):
         return True
 
-    # Safe fallback for very short clips (<15 min) where keyframes might be sparse
     if dur < 900.0 and _run([], 90):
         return True
 
