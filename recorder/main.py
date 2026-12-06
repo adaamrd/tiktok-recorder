@@ -168,7 +168,10 @@ def spawn_recorder_proc(u: str, u_dir: str) -> subprocess.Popen:
         "-user", u, "-mode", "automatic", "-automatic_interval", "1",
         "-no-update-check", "-output", u_dir,
     ]
-    clean_env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "TIKTOK_COOKIES")}
+    clean_env = {
+        k: v for k, v in os.environ.items()
+        if k not in ("GH_TOKEN", "TIKTOK_COOKIES", "EULERSTREAM_API_KEY", "SIGN_API_KEY")
+    }
     return subprocess.Popen(cmd, cwd="tiktok-live-recorder", env=clean_env, start_new_session=True)
 
 
