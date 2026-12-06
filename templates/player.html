@@ -35,12 +35,13 @@ video#vid {
   z-index: 1;
   will-change: transform, top, left;
 }
+video#vid-preload { display: none; width: 0; height: 0; position: absolute; pointer-events: none; }
 #audio-only-banner { position: absolute; top: 36%; left: 50%; transform: translate(-50%, -50%); z-index: 4; display: none; flex-direction: column; align-items: center; gap: 6px; padding: 14px 20px; border-radius: 18px; background: rgba(25,25,25,0.88); border: 1px solid rgba(255,0,80,0.45); pointer-events: none; text-align: center; }
 #audio-only-banner b { font-size: 14px; color: #fde047; }
 #audio-only-banner small { font-size: 11px; color: #ccc; }
 #touch-zone { position: absolute; inset: 0; z-index: 5; touch-action: none; }
 #big-play { position: absolute; top: 48%; left: 50%; transform: translate(-50%, -50%); z-index: 25; background: linear-gradient(135deg, #ff0050, #e60045); color: #fff; border: none; border-radius: 30px; padding: 13px 26px; font-size: 15px; font-weight: bold; cursor: pointer; white-space: nowrap; box-shadow: 0 6px 20px rgba(255,0,80,0.45); }
-#gesture-badge { position: absolute; top: 145px; left: 50%; transform: translateX(-50%); z-index: 35; background: rgba(0,0,0,0.85); color: #fde047; padding: 6px 15px; border-radius: 20px; font-size: 13px; font-weight: bold; display: none; pointer-events: none; border: 1px solid rgba(250,204,21,0.35); }
+#gesture-badge { position: absolute; top: 145px; left: 50%; transform: translateX(-50%); z-index: 35; background: rgba(0,0,0,0.88); color: #fde047; padding: 6px 15px; border-radius: 20px; font-size: 13px; font-weight: bold; display: none; pointer-events: none; border: 1px solid rgba(250,204,21,0.35); white-space: nowrap; max-width: 92%; overflow: hidden; text-overflow: ellipsis; }
 #top-ui-stack {
   position: absolute;
   top: max(10px, env(safe-area-inset-top, 10px));
@@ -69,8 +70,9 @@ body.is-fs #top-ui-stack { top: 24px; }
 }
 #hud::-webkit-scrollbar { display: none; }
 .hud-group { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
-.mini-btn { background: rgba(20,20,20,0.82); border: 1px solid rgba(255,255,255,0.22); color: #fff; border-radius: 16px; padding: 5px 9px; font-size: 11px; font-weight: bold; cursor: pointer; text-decoration: none; backdrop-filter: blur(6px); display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; }
+.mini-btn { background: rgba(20,20,20,0.84); border: 1px solid rgba(255,255,255,0.22); color: #fff; border-radius: 16px; padding: 5px 9px; font-size: 11px; font-weight: bold; cursor: pointer; text-decoration: none; backdrop-filter: blur(6px); display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; transition: background 0.18s ease, border-color 0.18s ease; }
 .mini-btn.active { background: #ff0050; border-color: #ff0050; }
+.mini-btn:disabled { opacity: 0.35; pointer-events: none; }
 #supporters-bar, #parts-bar {
   position: static;
   display: none;
@@ -83,6 +85,7 @@ body.is-fs #top-ui-stack { top: 24px; }
 }
 #supporters-bar::-webkit-scrollbar, #parts-bar::-webkit-scrollbar { display: none; }
 .sup-pill { background: rgba(250,204,21,0.22); border: 1px solid rgba(250,204,21,0.55); color: #fde047; border-radius: 14px; padding: 2px 8px; font-size: 11px; font-weight: bold; white-space: nowrap; flex-shrink: 0; }
+.preload-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #22c55e; margin-right: 4px; box-shadow: 0 0 6px #22c55e; }
 #pk-bar {
   position: relative;
   width: 100%;
@@ -120,6 +123,7 @@ body.is-fs #top-ui-stack { top: 24px; }
 #chat-box::-webkit-scrollbar { display: none; }
 .chat-msg { display: flex; align-items: flex-start; gap: 7px; background: rgba(0,0,0,var(--chat-bg)); padding: 4px 9px; border-radius: 14px; width: fit-content; max-width: 98%; }
 .chat-msg.gift-msg { background: rgba(234,179,8,0.3); border: 1px solid rgba(250,204,21,0.45); }
+.chat-msg.sys-msg { background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.2); font-size: 11px; color: #cbd5e1; }
 .chat-avatar { width: 22px; height: 22px; border-radius: 50%; flex-shrink: 0; display: flex; align-items: center; justify-content: center; font-weight: bold; font-size: 11px; color: #fff; overflow: hidden; }
 .chat-content { font-size: var(--chat-font); line-height: 1.35; word-break: break-word; text-shadow: 0 1px 2px rgba(0,0,0,0.95); }
 .chat-user { color: #fde047; font-weight: 700; margin-left: 5px; }
@@ -140,21 +144,25 @@ body.cc-mode .chat-msg { background: rgba(0,0,0,0.75); align-self: center; borde
 }
 body.is-fs #bottom-stack { bottom: max(32px, var(--bar-bottom)); }
 #bottom-stack.idle { opacity: 0.22; }
-#time-row { display: flex; justify-content: center; align-items: center; pointer-events: none; }
-#time-display { background: rgba(18,18,18,0.84); border: 1px solid rgba(255,255,255,0.2); color: #fff; border-radius: 12px; padding: 2px 10px; font-size: 11px; font-weight: bold; font-variant-numeric: tabular-nums; direction: ltr; }
-#controls-bar { height: 36px; display: flex; align-items: center; gap: 8px; padding: 0 12px; background: rgba(18,18,18,0.85); border: 1px solid rgba(255,255,255,0.18); border-radius: 18px; backdrop-filter: blur(6px); }
-#play-pause-btn { background: none; border: none; color: #fff; font-size: 15px; cursor: pointer; padding: 2px 4px; flex-shrink: 0; }
-#seek-wrap { position: relative; flex: 1; display: flex; align-items: center; direction: ltr; }
-#seek { width: 100%; height: 6px; accent-color: #ff0050; cursor: pointer; direction: ltr; z-index: 2; }
+#time-row { display: flex; justify-content: center; align-items: center; gap: 6px; pointer-events: none; }
+#time-display, #part-pill { background: rgba(18,18,18,0.84); border: 1px solid rgba(255,255,255,0.2); color: #fff; border-radius: 12px; padding: 2px 10px; font-size: 11px; font-weight: bold; font-variant-numeric: tabular-nums; direction: ltr; }
+#part-pill { display: none; color: #fde047; border-color: rgba(250,204,21,0.4); direction: rtl; }
+#controls-bar { height: 38px; display: flex; align-items: center; gap: 6px; padding: 0 10px; background: rgba(18,18,18,0.88); border: 1px solid rgba(255,255,255,0.18); border-radius: 19px; backdrop-filter: blur(6px); }
+.ctrl-icon-btn { background: none; border: none; color: #fff; font-size: 15px; cursor: pointer; padding: 2px 4px; flex-shrink: 0; line-height: 1; }
+.ctrl-icon-btn:disabled { opacity: 0.28; pointer-events: none; }
+#seek-wrap { position: relative; flex: 1; display: flex; align-items: center; direction: ltr; height: 20px; }
+#buf-track { position: absolute; left: 0; right: 0; height: 4px; border-radius: 2px; background: rgba(255,255,255,0.18); overflow: hidden; pointer-events: none; z-index: 0; }
+#buf-fill { height: 100%; width: 0%; background: rgba(255,255,255,0.45); transition: width 0.25s linear; }
+#seek { width: 100%; height: 6px; accent-color: #ff0050; cursor: pointer; direction: ltr; z-index: 2; background: transparent; }
 #markers-layer { position: absolute; inset: 0; pointer-events: none; z-index: 1; }
-.t-marker { position: absolute; top: -2px; width: 4px; height: 10px; border-radius: 2px; transform: translateX(-50%); box-shadow: 0 0 6px currentColor; }
-#seek-preview { position: absolute; bottom: calc(max(var(--bar-bottom), 30px) + 68px); left: 50%; transform: translateX(-50%); z-index: 38; background: rgba(12,12,12,0.96); border: 1.5px solid #ff0050; border-radius: 12px; padding: 6px; display: none; flex-direction: column; align-items: center; gap: 4px; pointer-events: none; box-shadow: 0 8px 20px rgba(0,0,0,0.85); width: 124px; }
+.t-marker { position: absolute; top: 5px; width: 4px; height: 10px; border-radius: 2px; transform: translateX(-50%); box-shadow: 0 0 6px currentColor; }
+#seek-preview { position: absolute; bottom: calc(max(var(--bar-bottom), 30px) + 70px); left: 50%; transform: translateX(-50%); z-index: 38; background: rgba(12,12,12,0.96); border: 1.5px solid #ff0050; border-radius: 12px; padding: 6px; display: none; flex-direction: column; align-items: center; gap: 4px; pointer-events: none; box-shadow: 0 8px 20px rgba(0,0,0,0.85); width: 124px; }
 #prev-sprite { width: 100px; height: 140px; border-radius: 8px; background-color: #111; background-repeat: no-repeat; background-size: 1000px 1400px; display: none; }
 #prev-vid { width: 104px; height: 138px; object-fit: cover; border-radius: 8px; background: #111; display: none; }
 #prev-time { font-size: 12px; font-weight: bold; color: #fde047; direction: ltr; font-variant-numeric: tabular-nums; }
 #prev-chat { font-size: 10px; color: #eee; max-width: 112px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; }
 #settings-panel { position: absolute; top: 56px; left: 8px; right: 8px; max-height: 76vh; overflow-y: auto; z-index: 40; background: rgba(15,15,15,0.96); border: 1px solid rgba(255,255,255,0.22); border-radius: 16px; padding: 12px; display: none; flex-direction: column; gap: 8px; pointer-events: auto; backdrop-filter: blur(10px); }
-.set-title { font-size: 12px; font-weight: bold; color: #fde047; margin-top: 2px; border-bottom: 1px solid rgba(255,255,255,0.1); padding-bottom: 3px; }
+.set-title { font-size: 12px; font-weight: bold; color: #fde047; margin-top: 2px; border-bottom: 1px solid rgba(255,255,255,0.1); padding-bottom: 3px; display: flex; justify-content: space-between; align-items: center; }
 .set-row { display: flex; align-items: center; justify-content: space-between; font-size: 11px; gap: 6px; }
 .set-row input[type=range] { flex: 1; accent-color: #ff0050; height: 5px; }
 .set-row span { min-width: 120px; color: #eee; }
@@ -166,6 +174,7 @@ body.is-fs #bottom-stack { bottom: max(32px, var(--bar-bottom)); }
 <body>
 <div id="app">
   <video id="vid" src="__FIRST_VIDEO_URL__" preload="auto" playsinline></video>
+  <video id="vid-preload" preload="auto" muted playsinline></video>
   <div id="audio-only-banner"><b>🎧 وضع الصوت فقط (توفير نت)</b><small>الشات يعمل بشكل كامل — بدّل للجودة الأصلية أو SD في أي وقت</small></div>
   <div id="touch-zone"></div>
   <button id="big-play" onclick="handleBigPlay()">▶️ تشغيل البث</button>
@@ -199,7 +208,7 @@ body.is-fs #bottom-stack { bottom: max(32px, var(--bar-bottom)); }
   </div>
 
   <div id="settings-panel">
-    <div class="set-title">🎞️ جودة التشغيل <span id="res-info" style="color:#cbd5e1;font-weight:normal;"></span></div>
+    <div class="set-title"><span>🎞️ جودة التشغيل</span><span id="res-info" style="color:#cbd5e1;font-weight:normal;font-size:11px;"></span></div>
     <div class="btn-row">
       <button class="mini-btn active" id="q-auto" onclick="setQuality('auto')">🤖 تلقائي (Auto)</button>
       <button class="mini-btn" id="q-origin" onclick="setQuality('origin')">💎 أصلية (Origin)</button>
@@ -207,7 +216,7 @@ body.is-fs #bottom-stack { bottom: max(32px, var(--bar-bottom)); }
       <button class="mini-btn" id="q-audio" onclick="setQuality('audio')" style="display:none;">🎧 صوت فقط</button>
     </div>
 
-    <div class="set-title">📱 أبعاد وملء شاشة الفيديو (تلقائي وقت القسط و PK)</div>
+    <div class="set-title"><span>📱 أبعاد وملء شاشة الفيديو (تلقائي وقت القسط و PK)</span></div>
     <div class="btn-row">
       <button class="mini-btn active" id="fit-auto" onclick="setFit('auto')">🤖 تلقائي ذكي</button>
       <button class="mini-btn" id="fit-cover" onclick="setFit('cover')">📱 ملء الشاشة</button>
@@ -221,7 +230,7 @@ body.is-fs #bottom-stack { bottom: max(32px, var(--bar-bottom)); }
     <div class="set-row"><span>موقع الفيديو (يمين/يسار):</span><input type="range" id="s-vid-x" min="-150" max="250" value="50"></div>
     <div class="set-row"><span>ارتفاع شريط التقديم (عن الهوم):</span><input type="range" id="s-bar-bottom" min="14" max="90" value="30"></div>
 
-    <div class="set-title">💬 تخصيص التعليقات والمزامنة</div>
+    <div class="set-title"><span>💬 تخصيص التعليقات والمزامنة</span><span id="chat-count-info" style="color:#cbd5e1;font-weight:normal;font-size:11px;"></span></div>
     <div class="set-row"><span>بداية صندوق التعليقات:</span><input type="range" id="s-chat-top" min="30" max="88" value="62"></div>
     <div class="set-row"><span>عرض صندوق التعليقات:</span><input type="range" id="s-chat-width" min="50" max="100" value="96"></div>
     <div class="set-row"><span>حجم خط التعليقات:</span><input type="range" id="s-chat-font" min="10" max="24" value="13"></div>
@@ -232,13 +241,13 @@ body.is-fs #bottom-stack { bottom: max(32px, var(--bar-bottom)); }
       <button class="mini-btn" onclick="shiftChat(2)">⏩ تعليقات +2ث</button>
     </div>
 
-    <div class="set-title">⚡ السرعة والعناصر</div>
+    <div class="set-title"><span>⚡ السرعة والعناصر</span></div>
     <div class="btn-row">
-      <button class="mini-btn" onclick="setSpeed(0.75)">0.75x</button>
+      <button class="mini-btn" id="sp-075" onclick="setSpeed(0.75)">0.75x</button>
       <button class="mini-btn active" id="sp-1" onclick="setSpeed(1)">1x</button>
-      <button class="mini-btn" onclick="setSpeed(1.25)">1.25x</button>
-      <button class="mini-btn" onclick="setSpeed(1.5)">1.5x</button>
-      <button class="mini-btn" onclick="setSpeed(2)">2x</button>
+      <button class="mini-btn" id="sp-125" onclick="setSpeed(1.25)">1.25x</button>
+      <button class="mini-btn" id="sp-15" onclick="setSpeed(1.5)">1.5x</button>
+      <button class="mini-btn" id="sp-2" onclick="setSpeed(2)">2x</button>
     </div>
     <div style="display:flex;justify-content:space-between;gap:6px;margin-top:4px;">
       <button class="mini-btn" onclick="toggleSupBar()">👑 إظهار/إخفاء الداعمين</button>
@@ -257,18 +266,25 @@ body.is-fs #bottom-stack { bottom: max(32px, var(--bar-bottom)); }
   </div>
 
   <div id="bottom-stack">
-    <div id="time-row"><span id="time-display">00:00:00 / --:--:-- (-00:00:00)</span></div>
+    <div id="time-row">
+      <span id="part-pill"></span>
+      <span id="time-display">00:00:00 / --:--:-- (-00:00:00)</span>
+    </div>
     <div id="controls-bar">
-      <button id="play-pause-btn" onclick="togglePlay()">⏸️</button>
+      <button class="ctrl-icon-btn" id="play-pause-btn" onclick="togglePlay()">⏸️</button>
+      <button class="ctrl-icon-btn" id="part-prev-btn" onclick="stepPart(-1)" title="الجزء السابق" style="display:none;">⏮️</button>
       <div id="seek-wrap">
+        <div id="buf-track"><div id="buf-fill"></div></div>
         <div id="markers-layer"></div>
         <input type="range" id="seek" min="0" max="18000" value="0" step="1">
       </div>
+      <button class="ctrl-icon-btn" id="part-next-btn" onclick="stepPart(1)" title="الجزء التالي" style="display:none;">⏭️</button>
     </div>
   </div>
 </div>
 <script>
 const PLAYLIST_GZIP_B64 = "__PLAYLIST_GZIP_B64__";
+const PREFS_KEY = "tt_replay_pro_prefs_v2";
 let PLAYLIST = [];
 let EVENTS = [];
 let THUMB_URL = "__FIRST_THUMB_URL__";
@@ -276,6 +292,7 @@ let currentPartIdx = 0;
 
 const appEl = document.getElementById('app');
 const vid = document.getElementById('vid');
+const vidPreload = document.getElementById('vid-preload');
 const audioBanner = document.getElementById('audio-only-banner');
 const prevVid = document.getElementById('prev-vid');
 const prevSprite = document.getElementById('prev-sprite');
@@ -286,8 +303,12 @@ const touchZone = document.getElementById('touch-zone');
 const bigPlay = document.getElementById('big-play');
 const hudPlayBtn = document.getElementById('hud-play-btn');
 const barPlayBtn = document.getElementById('play-pause-btn');
+const partPrevBtn = document.getElementById('part-prev-btn');
+const partNextBtn = document.getElementById('part-next-btn');
+const partPill = document.getElementById('part-pill');
 const qualityBtn = document.getElementById('quality-btn');
 const resInfo = document.getElementById('res-info');
+const chatCountInfo = document.getElementById('chat-count-info');
 const downloadBtn = document.getElementById('download-btn');
 const resetZoomBtn = document.getElementById('reset-zoom-btn');
 const badge = document.getElementById('gesture-badge');
@@ -297,6 +318,7 @@ const settingsPanel = document.getElementById('settings-panel');
 const chatBox = document.getElementById('chat-box');
 const uiLayer = document.getElementById('ui-layer');
 const seek = document.getElementById('seek');
+const bufFill = document.getElementById('buf-fill');
 const markersLayer = document.getElementById('markers-layer');
 const timeDisplay = document.getElementById('time-display');
 const viewerPill = document.getElementById('viewer-count');
@@ -321,6 +343,45 @@ var activeQuality = 'origin';
 var isLocalBlob = false;
 var stallTimestamps = [];
 var stallWatchTimer = null;
+var isTransitioningPart = false;
+var preloadedNextUrl = '';
+var preloadedPartIdx = -1;
+var preloadReady = false;
+var mediaErrRetries = 0;
+var badgeTimer = null;
+
+function savePrefs() {
+  try {
+    var data = {
+      qualityPref: qualityPref,
+      currentFit: currentFit,
+      baseSpeed: baseSpeed,
+      bb: document.getElementById('s-bar-bottom').value,
+      ct: document.getElementById('s-chat-top').value,
+      cw: document.getElementById('s-chat-width').value,
+      cf: document.getElementById('s-chat-font').value,
+      cb: document.getElementById('s-chat-bg').value
+    };
+    localStorage.setItem(PREFS_KEY, JSON.stringify(data));
+  } catch (e) {}
+}
+
+function loadPrefs() {
+  try {
+    var raw = localStorage.getItem(PREFS_KEY);
+    if (!raw) return;
+    var p = JSON.parse(raw);
+    if (!p || typeof p !== 'object') return;
+    if (p.qualityPref && ['auto','origin','sd','audio'].indexOf(p.qualityPref) !== -1) qualityPref = p.qualityPref;
+    if (p.currentFit && ['auto','cover','contain','fill'].indexOf(p.currentFit) !== -1) currentFit = p.currentFit;
+    if (p.baseSpeed && [0.75,1,1.25,1.5,2].indexOf(Number(p.baseSpeed)) !== -1) baseSpeed = Number(p.baseSpeed);
+    if (p.bb) document.getElementById('s-bar-bottom').value = p.bb;
+    if (p.ct) document.getElementById('s-chat-top').value = p.ct;
+    if (p.cw) document.getElementById('s-chat-width').value = p.cw;
+    if (p.cf) document.getElementById('s-chat-font').value = p.cf;
+    if (p.cb) document.getElementById('s-chat-bg').value = p.cb;
+  } catch (e) {}
+}
 
 function decodePackedEvents(arr) {
   if (!Array.isArray(arr)) return [];
@@ -387,6 +448,33 @@ function resolveAutoQuality(item) {
   return 'origin';
 }
 
+function resolveEffectiveQuality(item) {
+  var q = qualityPref === 'auto' ? resolveAutoQuality(item) : qualityPref;
+  if (q === 'sd' && (!item || !item.sd_url)) q = 'origin';
+  if (q === 'audio' && (!item || !item.audio_url)) q = (item && item.sd_url) ? 'sd' : 'origin';
+  return q;
+}
+
+function updateChatStatusNote() {
+  var chatCount = 0;
+  for (var i = 0; i < EVENTS.length; i++) {
+    if (EVENTS[i].type === 'chat' || EVENTS[i].type === 'gift') chatCount++;
+  }
+  chatCountInfo.textContent = chatCount > 0 ? ('(' + chatCount + ' رسالة)') : '(بلا تعليقات)';
+  if (chatCount === 0 && !isLocalBlob) {
+    chatBox.innerHTML = '';
+    var note = document.createElement('div');
+    note.className = 'chat-msg sys-msg';
+    note.textContent = '💬 لا توجد تعليقات محفوظة لهذا الجزء';
+    chatBox.appendChild(note);
+    setTimeout(function() {
+      if (note.parentNode === chatBox && chatBox.children.length === 1) {
+        note.style.opacity = '0.45';
+      }
+    }, 3500);
+  }
+}
+
 function updateQualityUI() {
   var item = getCurrentPart();
   var hasSD = !!(item && item.sd_url);
@@ -404,6 +492,34 @@ function updateQualityUI() {
   audioBanner.style.display = (activeQuality === 'audio' && !isLocalBlob) ? 'flex' : 'none';
 }
 
+function maybePreloadNextPart(remainingSec, durSec) {
+  if (isLocalBlob || !PLAYLIST || currentPartIdx + 1 >= PLAYLIST.length) return;
+  var threshold = (durSec && durSec < 30) ? durSec : 22;
+  if (remainingSec > threshold) return;
+  var nextIdx = currentPartIdx + 1;
+  var nextItem = PLAYLIST[nextIdx];
+  if (!nextItem) return;
+  var nextQ = resolveEffectiveQuality(nextItem);
+  var nextUrl = getUrlForQuality(nextItem, nextQ);
+  if (!nextUrl || nextUrl === preloadedNextUrl) return;
+  preloadedNextUrl = nextUrl;
+  preloadedPartIdx = nextIdx;
+  preloadReady = false;
+  vidPreload.src = nextUrl;
+  vidPreload.load();
+  if (nextItem.thumb_url) {
+    var img = new Image();
+    img.src = nextItem.thumb_url;
+  }
+}
+
+vidPreload.addEventListener('canplay', function() {
+  if (preloadedPartIdx === currentPartIdx + 1) {
+    preloadReady = true;
+    renderPartsBar();
+  }
+});
+
 function switchQualitySource(targetQ, reasonMsg) {
   var item = getCurrentPart();
   if (!item || isLocalBlob) return;
@@ -412,6 +528,8 @@ function switchQualitySource(targetQ, reasonMsg) {
   var newUrl = getUrlForQuality(item, targetQ);
   if (!newUrl) return;
   activeQuality = targetQ;
+  preloadedNextUrl = '';
+  preloadReady = false;
   updateQualityUI();
   downloadBtn.href = newUrl;
   if (vid.src === newUrl) {
@@ -422,6 +540,8 @@ function switchQualitySource(targetQ, reasonMsg) {
   var wasPlaying = !vid.paused || wantPlay;
   var curRate = baseSpeed || 1.0;
   stallTimestamps = [];
+  mediaErrRetries = 0;
+  isTransitioningPart = wasPlaying;
   vid.src = newUrl;
   vid.load();
   var onMeta = function() {
@@ -430,7 +550,8 @@ function switchQualitySource(targetQ, reasonMsg) {
       try { vid.currentTime = Math.min(Math.max(0, vid.duration - 1), resumeTime); } catch(e){}
     }
     vid.playbackRate = curRate;
-    if (wasPlaying) vid.play().catch(function(){});
+    if (wasPlaying) vid.play().catch(function(){ isTransitioningPart = false; });
+    else isTransitioningPart = false;
   };
   vid.addEventListener('loadedmetadata', onMeta);
   if (reasonMsg) showBadge(reasonMsg, 1800);
@@ -439,6 +560,7 @@ function switchQualitySource(targetQ, reasonMsg) {
 function setQuality(mode) {
   qualityPref = mode;
   stallTimestamps = [];
+  savePrefs();
   var item = getCurrentPart();
   if (!item || isLocalBlob) { updateQualityUI(); return; }
   if (mode === 'auto') {
@@ -486,36 +608,86 @@ function applyThumbUrl(u) {
 }
 applyThumbUrl(THUMB_URL);
 
-function switchPlaylistPart(idx, autoPlay) {
+function updatePartNavControls() {
+  var multi = !!(PLAYLIST && PLAYLIST.length > 1 && !isLocalBlob);
+  partPrevBtn.style.display = multi ? 'inline-block' : 'none';
+  partNextBtn.style.display = multi ? 'inline-block' : 'none';
+  partPill.style.display = multi ? 'inline-block' : 'none';
+  if (multi) {
+    partPrevBtn.disabled = currentPartIdx <= 0;
+    partNextBtn.disabled = currentPartIdx >= PLAYLIST.length - 1;
+    partPill.textContent = 'جزء ' + (currentPartIdx + 1) + '/' + PLAYLIST.length;
+  }
+}
+
+function stepPart(delta) {
+  var next = currentPartIdx + delta;
+  if (PLAYLIST && next >= 0 && next < PLAYLIST.length) {
+    switchPlaylistPart(next, true, false);
+  }
+}
+
+function switchPlaylistPart(idx, autoPlay, isAutoNext) {
   if (!PLAYLIST || idx < 0 || idx >= PLAYLIST.length) return;
   isLocalBlob = false;
+  isTransitioningPart = !!autoPlay;
   currentPartIdx = idx;
+  mediaErrRetries = 0;
   var item = PLAYLIST[idx];
-  var targetQ = qualityPref === 'auto' ? resolveAutoQuality(item) : qualityPref;
-  if (targetQ === 'sd' && !item.sd_url) targetQ = 'origin';
-  if (targetQ === 'audio' && !item.audio_url) targetQ = 'origin';
+  var targetQ = resolveEffectiveQuality(item);
   activeQuality = targetQ;
   var chosenUrl = getUrlForQuality(item, targetQ);
-  if (vid.src !== chosenUrl) vid.src = chosenUrl;
+
+  if (preloadedPartIdx !== idx) {
+    preloadedNextUrl = '';
+    preloadedPartIdx = -1;
+    preloadReady = false;
+    try { vidPreload.removeAttribute('src'); vidPreload.load(); } catch (e) {}
+  } else {
+    preloadedNextUrl = '';
+    preloadedPartIdx = -1;
+    preloadReady = false;
+  }
+
+  vid.src = chosenUrl;
+  vid.load();
   downloadBtn.href = chosenUrl || '#';
   applyThumbUrl(item.thumb_url || '');
   EVENTS = item.events || [];
   totalDuration = EVENTS.length > 0 ? Math.max(60, EVENTS[EVENTS.length - 1].t + 15) : 3600;
   seek.max = totalDuration;
   seek.value = 0;
+  bufFill.style.width = '0%';
   chatBox.innerHTML = '';
   pkBar.style.display = 'none';
   lastIdx = 0;
   stallTimestamps = [];
   updateQualityUI();
+  updateChatStatusNote();
   renderMarkers();
   renderPartsBar();
-  if (PLAYLIST.length > 1) showBadge('🎬 الجزء ' + (idx + 1) + ' من ' + PLAYLIST.length, 1600);
-  if (autoPlay) handleBigPlay();
+  updatePartNavControls();
+  if (PLAYLIST.length > 1) {
+    showBadge((isAutoNext ? '⏭️ متابعة: ' : '🎬 ') + 'الجزء ' + (idx + 1) + ' من ' + PLAYLIST.length, 1600);
+  }
+  if (autoPlay) {
+    wantPlay = true;
+    if (!isAutoNext) bigPlay.textContent = '⏳ جاري تحميل الجزء...';
+    var p = vid.play();
+    if (p && p.catch) {
+      p.catch(function() {
+        if (retryTimer) clearInterval(retryTimer);
+        retryTimer = setInterval(function() {
+          if (!wantPlay || !vid.paused) { clearInterval(retryTimer); retryTimer = null; return; }
+          vid.play().catch(function(){});
+        }, 700);
+      });
+    }
+  }
 }
 
 function renderPartsBar() {
-  if (!PLAYLIST || PLAYLIST.length <= 1) {
+  if (!PLAYLIST || PLAYLIST.length <= 1 || isLocalBlob) {
     partsBar.style.display = 'none';
     return;
   }
@@ -524,15 +696,58 @@ function renderPartsBar() {
   PLAYLIST.forEach(function(pt, i) {
     var b = document.createElement('button');
     b.className = 'mini-btn' + (i === currentPartIdx ? ' active' : '');
-    b.textContent = '🎬 الجزء ' + (i + 1);
-    b.onclick = function() { switchPlaylistPart(i, true); };
+    if (preloadReady && i === currentPartIdx + 1) {
+      var dot = document.createElement('span');
+      dot.className = 'preload-dot';
+      b.appendChild(dot);
+    }
+    b.appendChild(document.createTextNode('🎬 الجزء ' + (i + 1)));
+    b.onclick = function() { switchPlaylistPart(i, true, false); };
     partsBar.appendChild(b);
+    if (i === currentPartIdx) {
+      setTimeout(function() {
+        try { b.scrollIntoView({inline: 'center', block: 'nearest', behavior: 'smooth'}); } catch(e){}
+      }, 30);
+    }
   });
 }
 
 vid.addEventListener('ended', function() {
-  if (PLAYLIST && currentPartIdx + 1 < PLAYLIST.length) {
-    switchPlaylistPart(currentPartIdx + 1, true);
+  if (PLAYLIST && currentPartIdx + 1 < PLAYLIST.length && !isLocalBlob) {
+    switchPlaylistPart(currentPartIdx + 1, true, true);
+  } else {
+    isTransitioningPart = false;
+  }
+});
+
+vid.addEventListener('error', function() {
+  if (isLocalBlob) return;
+  var item = getCurrentPart();
+  if (activeQuality !== 'origin' && item && item.video_url) {
+    switchQualitySource('origin', '⚠️ تعذر المسار البديل — تم الرجوع للجودة الأصلية');
+    return;
+  }
+  if (mediaErrRetries < 2) {
+    mediaErrRetries++;
+    var t = vid.currentTime || 0;
+    showBadge('🔄 إعادة الاتصال بالبث (' + mediaErrRetries + '/2)...', 2000);
+    setTimeout(function() {
+      vid.load();
+      if (t > 1) {
+        var restore = function() {
+          vid.removeEventListener('loadedmetadata', restore);
+          try { vid.currentTime = t; } catch(e){}
+          vid.play().catch(function(){});
+        };
+        vid.addEventListener('loadedmetadata', restore);
+      } else {
+        vid.play().catch(function(){});
+      }
+    }, 1500 * mediaErrRetries);
+  } else {
+    isTransitioningPart = false;
+    bigPlay.textContent = '⚠️ تعذر التحميل — اضغط للمحاولة';
+    bigPlay.style.display = 'block';
   }
 });
 
@@ -572,11 +787,22 @@ vid.addEventListener('loadedmetadata', function() {
     seek.max = totalDuration;
     renderMarkers();
   }
+  vid.playbackRate = baseSpeed;
   autoAdjustAspect();
   if (wantPlay && vid.paused) vid.play().catch(function(){});
 });
 vid.addEventListener('canplay', function() {
+  vid.playbackRate = baseSpeed;
   if (wantPlay && vid.paused) vid.play().catch(function(){});
+});
+vid.addEventListener('progress', function() {
+  try {
+    var dur = (vid.duration && isFinite(vid.duration)) ? vid.duration : totalDuration;
+    if (dur > 0 && vid.buffered && vid.buffered.length > 0) {
+      var endBuf = vid.buffered.end(vid.buffered.length - 1);
+      bufFill.style.width = Math.min(100, Math.max(0, (endBuf / dur) * 100)) + '%';
+    }
+  } catch (e) {}
 });
 
 function shiftChat(delta) {
@@ -614,7 +840,7 @@ function handleBigPlay() {
     p.catch(function() {
       if (retryTimer) clearInterval(retryTimer);
       retryTimer = setInterval(function() {
-        if (!wantPlay || !vid.paused) { clearInterval(retryTimer); return; }
+        if (!wantPlay || !vid.paused) { clearInterval(retryTimer); retryTimer = null; return; }
         vid.play().catch(function(){});
       }, 900);
     });
@@ -639,10 +865,12 @@ vid.addEventListener('waiting', function() {
 });
 vid.addEventListener('playing', function() {
   wantPlay = false;
+  isTransitioningPart = false;
+  mediaErrRetries = 0;
+  vid.playbackRate = baseSpeed;
   if (retryTimer) { clearInterval(retryTimer); retryTimer = null; }
   if (stallWatchTimer) { clearTimeout(stallWatchTimer); stallWatchTimer = null; }
   bigPlay.style.display = 'none';
-  badge.style.display = 'none';
   hudPlayBtn.textContent = '⏸️';
   barPlayBtn.textContent = '⏸️';
   wakeHUD();
@@ -652,7 +880,7 @@ document.addEventListener('fullscreenchange', function() {
   document.body.classList.toggle('is-fs', !!document.fullscreenElement);
 });
 
-function setFit(mode) {
+function setFit(mode, skipSave) {
   currentFit = mode;
   if (mode === 'auto') autoAdjustAspect();
   else document.documentElement.style.setProperty('--vid-fit', mode);
@@ -660,13 +888,23 @@ function setFit(mode) {
     var b = document.getElementById('fit-' + m);
     if (b) b.classList.toggle('active', m === mode);
   });
-  applySettings();
+  applySettings(skipSave);
 }
 
-function setSpeed(r) {
-  baseSpeed = r;
-  vid.playbackRate = r;
-  showBadge('⚡ السرعة ' + r + 'x', 800);
+function updateSpeedButtons() {
+  var map = {'0.75': 'sp-075', '1': 'sp-1', '1.25': 'sp-125', '1.5': 'sp-15', '2': 'sp-2'};
+  Object.keys(map).forEach(function(k) {
+    var el = document.getElementById(map[k]);
+    if (el) el.classList.toggle('active', Number(k) === baseSpeed);
+  });
+}
+
+function setSpeed(r, silent) {
+  baseSpeed = Number(r) || 1;
+  vid.playbackRate = baseSpeed;
+  updateSpeedButtons();
+  savePrefs();
+  if (!silent) showBadge('⚡ السرعة ' + baseSpeed + 'x', 800);
 }
 
 function toggleSupBar() {
@@ -674,7 +912,7 @@ function toggleSupBar() {
   supBar.style.display = hideSupporters ? 'none' : (supBar.children.length ? 'flex' : 'none');
 }
 
-function applySettings() {
+function applySettings(skipSave) {
   var vy = parseFloat(document.getElementById('s-vid-y').value);
   var vx = parseFloat(document.getElementById('s-vid-x').value);
   var vs = parseFloat(document.getElementById('s-vid-scale').value);
@@ -697,6 +935,7 @@ function applySettings() {
   document.documentElement.style.setProperty('--chat-font', cf + 'px');
   document.documentElement.style.setProperty('--chat-bg', (cb / 100));
   resetZoomBtn.style.display = (vs > 103 || Math.abs(vy - 50) > 1 || Math.abs(vx - 50) > 1) ? 'block' : 'none';
+  if (!skipSave) savePrefs();
 }
 
 function resetPinchZoom() {
@@ -705,7 +944,7 @@ function resetPinchZoom() {
   document.getElementById('s-vid-sy').value = 100;
   document.getElementById('s-vid-y').value = 50;
   document.getElementById('s-vid-x').value = 50;
-  applySettings();
+  applySettings(true);
   resetZoomBtn.style.display = 'none';
   showBadge('🔄 تم إرجاع الحجم الحقيقي 1x', 800);
 }
@@ -716,12 +955,14 @@ function resetSettings() {
   document.getElementById('s-chat-width').value = 96;
   document.getElementById('s-chat-font').value = 13;
   document.getElementById('s-chat-bg').value = 45;
+  setSpeed(1, true);
   setFit('auto');
   resetPinchZoom();
+  savePrefs();
 }
 
 ['s-vid-y','s-vid-x','s-vid-scale','s-vid-sx','s-vid-sy','s-bar-bottom','s-chat-top','s-chat-width','s-chat-font','s-chat-bg'].forEach(function(id) {
-  document.getElementById(id).addEventListener('input', applySettings);
+  document.getElementById(id).addEventListener('input', function() { applySettings(false); });
 });
 
 function toggleSettings() {
@@ -759,13 +1000,16 @@ chatBox.addEventListener('touchend', function(e) {
 function showBadge(txt, ms) {
   badge.textContent = txt;
   badge.style.display = 'block';
-  if (ms) setTimeout(function() { badge.style.display = 'none'; }, ms);
+  if (badgeTimer) { clearTimeout(badgeTimer); badgeTimer = null; }
+  if (ms) badgeTimer = setTimeout(function() { badge.style.display = 'none'; }, ms);
 }
 
 document.getElementById('local-file').addEventListener('change', function(e) {
   if (e.target.files && e.target.files[0]) {
     isLocalBlob = true;
     audioBanner.style.display = 'none';
+    updatePartNavControls();
+    renderPartsBar();
     var blobUrl = URL.createObjectURL(e.target.files[0]);
     vid.src = blobUrl;
     prevVid.src = blobUrl;
@@ -777,11 +1021,12 @@ document.getElementById('local-file').addEventListener('change', function(e) {
 
 function togglePlay() {
   if (vid.paused) handleBigPlay();
-  else { wantPlay = false; vid.pause(); }
+  else { wantPlay = false; isTransitioningPart = false; vid.pause(); }
   wakeHUD();
 }
 vid.addEventListener('pause', function() {
   if (stallWatchTimer) { clearTimeout(stallWatchTimer); stallWatchTimer = null; }
+  if (isTransitioningPart || (vid.ended && PLAYLIST && currentPartIdx + 1 < PLAYLIST.length)) return;
   hudPlayBtn.textContent = '▶️';
   barPlayBtn.textContent = '▶️';
   bigPlay.textContent = '▶️ تشغيل البث';
@@ -798,6 +1043,10 @@ function toggleUI() {
 function syncChatTo(targetTime) {
   chatBox.innerHTML = '';
   lastIdx = 0;
+  if (EVENTS.length === 0) {
+    updateChatStatusNote();
+    return;
+  }
   while (lastIdx < EVENTS.length && EVENTS[lastIdx].t < targetTime - 15) lastIdx++;
   while (lastIdx < EVENTS.length && EVENTS[lastIdx].t <= targetTime) {
     addChatRow(EVENTS[lastIdx]);
@@ -855,7 +1104,7 @@ touchZone.addEventListener('touchmove', function(e) {
       }
       newScale = Math.max(100, Math.min(1000, newScale));
       document.getElementById('s-vid-scale').value = newScale;
-      applySettings();
+      applySettings(true);
       showBadge('🔍 زوم: ' + (newScale / 100).toFixed(1) + 'x', 600);
     }
     return;
@@ -873,7 +1122,7 @@ touchZone.addEventListener('touchmove', function(e) {
     var ny = Math.max(-150, Math.min(250, panStartVY + (dy / h) * 100));
     document.getElementById('s-vid-x').value = nx;
     document.getElementById('s-vid-y').value = ny;
-    applySettings();
+    applySettings(true);
   }
 }, {passive: true});
 
@@ -1030,12 +1279,17 @@ vid.addEventListener('timeupdate', function() {
   var dur = (vid.duration && isFinite(vid.duration)) ? vid.duration : totalDuration;
   var rem = Math.max(0, dur - cur);
   timeDisplay.textContent = fmtHMS(cur) + ' / ' + fmtHMS(dur) + ' (-' + fmtHMS(rem) + ')';
+  maybePreloadNextPart(rem, dur);
   var adjCur = cur + chatOffset;
   while (lastIdx < EVENTS.length && EVENTS[lastIdx].t <= adjCur) {
     addChatRow(EVENTS[lastIdx]);
     lastIdx++;
   }
 });
+
+loadPrefs();
+setFit(currentFit, true);
+updateSpeedButtons();
 
 unpackPlaylist(PLAYLIST_GZIP_B64).then(function(pl) {
   PLAYLIST = pl || [];
@@ -1047,15 +1301,16 @@ unpackPlaylist(PLAYLIST_GZIP_B64).then(function(pl) {
       totalDuration = EVENTS.length > 0 ? Math.max(60, EVENTS[EVENTS.length - 1].t + 15) : 3600;
       seek.max = totalDuration;
     }
-    if (isSlowNetwork() && p0.sd_url) {
-      activeQuality = 'sd';
-      vid.src = p0.sd_url;
-      downloadBtn.href = p0.sd_url;
-    } else {
-      activeQuality = 'origin';
+    activeQuality = resolveEffectiveQuality(p0);
+    var initUrl = getUrlForQuality(p0, activeQuality);
+    if (initUrl && vid.src !== initUrl) {
+      vid.src = initUrl;
+      downloadBtn.href = initUrl;
     }
     updateQualityUI();
+    updateChatStatusNote();
     renderPartsBar();
+    updatePartNavControls();
     renderMarkers();
   }
 }).catch(function(err) {
