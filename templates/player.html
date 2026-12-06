@@ -638,16 +638,10 @@ function switchPlaylistPart(idx, autoPlay, isAutoNext) {
   activeQuality = targetQ;
   var chosenUrl = getUrlForQuality(item, targetQ);
 
-  if (preloadedPartIdx !== idx) {
-    preloadedNextUrl = '';
-    preloadedPartIdx = -1;
-    preloadReady = false;
-    try { vidPreload.removeAttribute('src'); vidPreload.load(); } catch (e) {}
-  } else {
-    preloadedNextUrl = '';
-    preloadedPartIdx = -1;
-    preloadReady = false;
-  }
+  preloadedNextUrl = '';
+  preloadedPartIdx = -1;
+  preloadReady = false;
+  try { vidPreload.pause(); vidPreload.removeAttribute('src'); vidPreload.load(); } catch (e) {}
 
   vid.src = chosenUrl;
   vid.load();
