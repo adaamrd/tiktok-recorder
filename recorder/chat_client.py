@@ -4,7 +4,29 @@ import os
 import threading
 import time
 
+from recorder.config import CHAT_SIGN_MIN_GAP_SEC
 from recorder.player_builder import clean_emojis
+
+_SIGN_LOCK = threading.Lock()
+_LAST_SIGN_TS = 0.0
+
+
+def _acquire_sign_slot(should_abort, min_gap: float = CHAT_SIGN_MIN_GAP_SEC) -> bool:
+    """Globally stagger chat sign requests across concurrent streams to prevent 429 bursts."""
+    global _LAST_SIGN_TS
+    with _SIGN_LOCK:
+        now = time.time()
+        wait = (_LAST_SIGN_TS + min_gap) - now
+        if wait > 0:
+            deadline = now + wait
+            while time.time() < deadline:
+                if should_abort():
+                    return False
+                time.sleep(0.5)
+        if should_abort():
+            return False
+        _LAST_SIGN_TS = time.time()
+        return True
 
 
 def fmt_srt_time(seconds: int) -> str:
