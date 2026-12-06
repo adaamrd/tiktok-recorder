@@ -1,3 +1,4 @@
+import glob
 import json
 import os
 import shutil
@@ -10,7 +11,9 @@ from datetime import datetime
 
 from recorder.config import (
     ICONS,
+    MIN_FREE_DISK_BYTES,
     MIN_VIDEO_BYTES,
+    MULTI_STREAM_PREVIEW_MIN_FREE_BYTES,
     OUT_DIR,
     PREVIEW_MIN_FREE_DISK_BYTES,
     REMOTE_VERIFY_RATIO,
@@ -88,6 +91,27 @@ def _is_primary_mp4_name(name: str) -> bool:
         and not name.startswith("LIVE_PREVIEW_")
         and not name.endswith("_sd.mp4")
     )
+
+
+def _reclaim_nonessential_sd_space(target_bytes: int, preferred_sd_raw: str | None = None) -> None:
+    """Drop non-essential .sd_raw sidecar files if disk space is tight before remuxing Origin."""
+    if get_free_disk_bytes(OUT_DIR) >= target_bytes:
+        return
+    candidates: list[str] = []
+    if preferred_sd_raw and os.path.exists(preferred_sd_raw):
+        candidates.append(preferred_sd_raw)
+    for p in glob.glob(os.path.join(OUT_DIR, "*", "*.sd_raw")):
+        if p not in candidates and os.path.exists(p):
+            candidates.append(p)
+    for p in candidates:
+        if get_free_disk_bytes(OUT_DIR) >= target_bytes:
+            break
+        try:
+            sz_mb = os.path.getsize(p) / 1e6
+            os.remove(p)
+            print(f"[disk-rescue] Removed non-essential SD sidecar ({sz_mb:.1f} MB) to protect Origin remux.", flush=True)
+        except Exception:
+            pass
 
 
 def verify_remote_asset(tag: str, asset_name: str, expected_local_size: int) -> bool:
@@ -341,8 +365,9 @@ class ReleaseManager:
 
     def upload_live_preview(self, u: str, active_raw: str, reason: str = "auto") -> bool:
         """Create and upload a non-disruptive A/B rotated LIVE_PREVIEW snapshot while recording continues."""
-        if get_free_disk_bytes(OUT_DIR) < PREVIEW_MIN_FREE_DISK_BYTES:
-            print(f"[preview:{u}] Skipped ({reason}): free disk < 5 GB safety floor.", flush=True)
+        min_disk = MULTI_STREAM_PREVIEW_MIN_FREE_BYTES if reason.startswith("auto") else PREVIEW_MIN_FREE_DISK_BYTES
+        if get_free_disk_bytes(OUT_DIR) < min_disk:
+            print(f"[preview:{u}] Skipped ({reason}): free disk < {min_disk/1e9:.1f} GB safety floor.", flush=True)
             return False
 
         with self.state_lock:
@@ -501,10 +526,11 @@ class ReleaseManager:
         sd_raw = base_prefix + ".sd_raw"
         sd_meta = base_prefix + ".sd_meta.json"
         sd_offset = _read_sd_offset(base_prefix)
-        has_sd_raw = os.path.exists(sd_raw) and os.path.getsize(sd_raw) >= MIN_VIDEO_BYTES
         segments: list[dict] = []
 
         if raw_file and os.path.exists(raw_file):
+            raw_sz = os.path.getsize(raw_file)
+            _reclaim_nonessential_sd_space(max(MIN_FREE_DISK_BYTES, int(raw_sz * 1.35)), preferred_sd_raw=sd_raw)
             segments = remux_and_split_if_needed(raw_file, clean_prefix)
             if not segments:
                 if os.path.exists(mp4_orig) and strict_verify_mp4(None, mp4_orig):
@@ -524,6 +550,8 @@ class ReleaseManager:
             segments = [{"mp4": dst_mp4, "start": 0.0, "end": meta["duration"], "duration": meta["duration"]}]
         else:
             return False
+
+        has_sd_raw = os.path.exists(sd_raw) and os.path.getsize(sd_raw) >= MIN_VIDEO_BYTES
 
         all_events = load_and_merge_events(
             jsonl_path=base_prefix + ".jsonl" if os.path.exists(base_prefix + ".jsonl") else clean_prefix + ".jsonl",
@@ -572,7 +600,7 @@ class ReleaseManager:
             has_thumb = generate_sprite_sheet(seg_mp4, seg_thumb)
             has_audio = extract_audio_m4a(seg_mp4, seg_audio)
             has_sd = False
-            if has_sd_raw:
+            if has_sd_raw and get_free_disk_bytes(OUT_DIR) >= MIN_FREE_DISK_BYTES:
                 sd_start = max(0.0, seg["start"] - sd_offset)
                 has_sd = remux_sd_segment(
                     sd_raw,
@@ -594,7 +622,6 @@ class ReleaseManager:
                     if not upload_asset_with_retry(tag, side_f, verify_size=True, retries=3):
                         return False
 
-            # Optional alternate qualities (SD + Audio): upload best-effort without ever blocking Origin
             sd_uploaded = False
             if has_sd and os.path.exists(seg_sd):
                 sd_uploaded = upload_asset_with_retry(tag, seg_sd, verify_size=True, retries=2)
@@ -608,6 +635,14 @@ class ReleaseManager:
                 "has_sd": sd_uploaded,
                 "has_audio": au_uploaded,
             }
+
+            # Immediately reclaim verified segment disk space (crucial when 2-3 streams are live)
+            for seg_done_f in (seg_mp4, seg_sd, seg_audio, seg_thumb):
+                if seg_done_f and os.path.exists(seg_done_f):
+                    try:
+                        os.remove(seg_done_f)
+                    except Exception:
+                        pass
 
         html_path = os.path.join(u_dir, "TikTok_Player.html")
         files_to_cleanup.add(html_path)
@@ -672,7 +707,7 @@ class ReleaseManager:
             self.upload_threads.append(t)
         t.start()
 
-    def join_all(self, timeout_per_thread: int = 600) -> None:
+    def join_all(self, timeout_per_thread: int = 900) -> None:
         with self.state_lock:
             threads = list(self.upload_threads)
         for t in threads:

@@ -11,10 +11,15 @@ from datetime import datetime
 
 from recorder.chat_client import flush_pre_events, start_chat_thread
 from recorder.config import (
+    DISK_RELIEF_THRESHOLD_BYTES,
     MAX_CONCURRENT_GUESTS,
     MAX_CONTINUOUS_RAW_BYTES,
     MIN_FREE_DISK_BYTES,
     MIN_VIDEO_BYTES,
+    MULTI_STREAM_PREVIEW_MIN_FREE_BYTES,
+    MULTI_STREAM_SD_MIN_FREE_BYTES,
+    MULTI_STREAM_THREE_MAX_RAW_BYTES,
+    MULTI_STREAM_TWO_MAX_RAW_BYTES,
     OUT_DIR,
     PREVIEW_COOLDOWN_SEC,
     PREVIEW_INTERVAL_SEC,
@@ -39,6 +44,7 @@ from recorder.release_manager import ReleaseManager
 from recorder.sd_capture import SDCapture
 
 HANDOFF_LEAD_SEC = 75
+DISK_RELIEF_COOLDOWN_SEC = 60
 
 stop_requested = False
 state: dict[str, dict] = {}
@@ -259,6 +265,36 @@ def collect_pending_bases(u_dir: str) -> list[str]:
     return sorted(bases)
 
 
+def _effective_max_raw_bytes(active_count: int) -> int:
+    if active_count >= 3:
+        return MULTI_STREAM_THREE_MAX_RAW_BYTES
+    if active_count == 2:
+        return MULTI_STREAM_TWO_MAX_RAW_BYTES
+    return MAX_CONTINUOUS_RAW_BYTES
+
+
+def _shed_running_sd_sidecars(cur_users: list[str], reason: str) -> None:
+    for u in cur_users:
+        with state_lock:
+            st = state.get(u)
+        if not st:
+            continue
+        with st["lock"]:
+            sd_cap = st.get("sd_cap")
+            st["sd_cap"] = None
+        if sd_cap is not None:
+            try:
+                sd_cap.stop(wait_sec=3.0)
+                if sd_cap.out_raw_path and os.path.exists(sd_cap.out_raw_path):
+                    sz_mb = os.path.getsize(sd_cap.out_raw_path) / 1e6
+                    os.remove(sd_cap.out_raw_path)
+                    print(f"[governor:{u}] Shed SD sidecar ({sz_mb:.1f} MB, {reason}) to protect Origin.", flush=True)
+                else:
+                    print(f"[governor:{u}] Stopped SD sidecar ({reason}) to protect Origin.", flush=True)
+            except Exception:
+                pass
+
+
 def main() -> None:
     global stop_requested
     os.makedirs(OUT_DIR, exist_ok=True)
@@ -302,6 +338,7 @@ def main() -> None:
     release_mgr: ReleaseManager | None = None
     start_global = time.time()
     last_snapshot_poll = 0.0
+    last_disk_relief_ts = 0.0
     last_handled_snapshot_id = _get_latest_snapshot_run_id(0.0) or 0
 
     def _persist_guest_meta(u_dir: str, guest_of: str | None) -> None:
@@ -395,12 +432,20 @@ def main() -> None:
     )
     release_mgr = ReleaseManager(state, state_lock, guest_hunter=guest_hunter)
 
-    for u in get_initial_users():
+    initial_users = get_initial_users()
+    for idx, u in enumerate(initial_users):
+        if idx > 0:
+            time.sleep(2.0)
         init_user_worker(u)
 
     guest_hunter.start()
 
-    def tick_user(u: str, manual_snapshot_requested: bool = False) -> None:
+    def tick_user(
+        u: str,
+        manual_snapshot_requested: bool = False,
+        active_count: int = 1,
+        disk_relief_target: str | None = None,
+    ) -> None:
         with state_lock:
             st = state.get(u)
         if not st:
@@ -421,6 +466,8 @@ def main() -> None:
             latest_raw = max(raw_files, key=os.path.getmtime)
             cur_size = os.path.getsize(latest_raw)
             now_ts = time.time()
+            free_disk = get_free_disk_bytes(OUT_DIR)
+
             if latest_raw != st["active_flv"]:
                 prev_raw = seal_and_detach_active(st)
                 if prev_raw and os.path.exists(prev_raw) and os.path.getsize(prev_raw) > MIN_VIDEO_BYTES:
@@ -431,9 +478,17 @@ def main() -> None:
                 if base_name:
                     mtime = os.path.getmtime(latest_raw)
                     est_start = (mtime - 2.0) if (0 <= (now_ts - mtime) <= 20.0) else now_ts
+                    # Only launch secondary SD sidecar if this is the sole active stream AND disk >= 7.5 GB
+                    projected_active = active_count + (0 if st.get("active_flv") else 1)
                     sd_cap = None
-                    if get_free_disk_bytes(OUT_DIR) >= PREVIEW_MIN_FREE_DISK_BYTES:
+                    if projected_active == 1 and free_disk >= MULTI_STREAM_SD_MIN_FREE_BYTES:
                         sd_cap = SDCapture(u, base_name + ".sd_raw", cookie_jar, idc, ms_token)
+                    else:
+                        print(
+                            f"[governor:{u}] Skipping SD sidecar (live={projected_active}, free={free_disk/1e9:.1f}GB); "
+                            "Origin + Audio active.",
+                            flush=True,
+                        )
                     with st["lock"]:
                         st["active_flv"] = latest_raw
                         st["last_size"] = cur_size
@@ -457,7 +512,10 @@ def main() -> None:
 
                 still_open = _is_file_open_by_pid(proc_pid, latest_raw)
                 idle_sec = now_ts - st["last_growth"]
-                free_disk = get_free_disk_bytes(OUT_DIR)
+                max_raw_cap = _effective_max_raw_bytes(active_count)
+                needs_disk_relief = (disk_relief_target == u) or (
+                    cur_size > MIN_VIDEO_BYTES and free_disk > 0 and free_disk < MIN_FREE_DISK_BYTES
+                )
 
                 if not still_open and cur_size > MIN_VIDEO_BYTES and idle_sec > 6:
                     finished_raw = seal_and_detach_active(st)
@@ -465,13 +523,13 @@ def main() -> None:
                     if fin_bp:
                         release_mgr.async_upload_stream(u, fin_bp)
                 elif (
-                    cur_size >= MAX_CONTINUOUS_RAW_BYTES
-                    or (cur_size > MIN_VIDEO_BYTES and free_disk > 0 and free_disk < MIN_FREE_DISK_BYTES)
+                    cur_size >= max_raw_cap
+                    or needs_disk_relief
                     or (cur_size > MIN_VIDEO_BYTES and idle_sec > STALL_TIMEOUT_SEC)
                 ):
                     print(
-                        f"[main:{u}] Triggering safety flush (raw_mb={cur_size/1e6:.1f}, "
-                        f"free_gb={free_disk/1e9:.1f}, idle={idle_sec:.0f}s)",
+                        f"[main:{u}] Triggering safety flush (raw_mb={cur_size/1e6:.1f}, cap_mb={max_raw_cap/1e6:.0f}, "
+                        f"live={active_count}, free_gb={free_disk/1e9:.1f}, idle={idle_sec:.0f}s)",
                         flush=True,
                     )
                     graceful_stop(st["proc"], active_file=latest_raw)
@@ -483,9 +541,17 @@ def main() -> None:
                         st["proc"] = spawn_recorder_proc(u, u_dir)
                 elif still_open and cur_size >= PREVIEW_MIN_STREAM_BYTES and not st.get("preview_running"):
                     since_prev = now_ts - st.get("last_preview_ts", now_ts)
-                    if manual_snapshot_requested and since_prev >= PREVIEW_COOLDOWN_SEC:
+                    if (
+                        manual_snapshot_requested
+                        and since_prev >= PREVIEW_COOLDOWN_SEC
+                        and free_disk >= PREVIEW_MIN_FREE_DISK_BYTES
+                    ):
                         release_mgr.async_live_preview(u, latest_raw, reason="on-demand")
-                    elif since_prev >= PREVIEW_INTERVAL_SEC:
+                    elif (
+                        active_count == 1
+                        and since_prev >= PREVIEW_INTERVAL_SEC
+                        and free_disk >= MULTI_STREAM_PREVIEW_MIN_FREE_BYTES
+                    ):
                         release_mgr.async_live_preview(u, latest_raw, reason="auto-45m")
 
         now_ts = time.time()
@@ -509,7 +575,7 @@ def main() -> None:
         run_hours_val = 5.0
     successor_dispatched = False
     print(
-        f"[main] Started continuous zero-gap multi-quality recorder for {users_list} "
+        f"[main] Started Smart Multi-Stream zero-gap recorder for {users_list} "
         f"(slot={os.environ.get('RUN_SLOT', 'A')}, max {max_sec}s)",
         flush=True,
     )
@@ -526,11 +592,43 @@ def main() -> None:
 
         with state_lock:
             cur_users = list(users_list)
-            any_active_stream = any(state.get(x, {}).get("active_flv") for x in cur_users)
+            active_sizes: dict[str, int] = {}
+            for x in cur_users:
+                af = (state.get(x) or {}).get("active_flv")
+                if af and os.path.exists(af):
+                    try:
+                        active_sizes[x] = os.path.getsize(af)
+                    except Exception:
+                        active_sizes[x] = 0
+
+        active_count = len(active_sizes)
+        free_disk = get_free_disk_bytes(OUT_DIR)
+
+        # Smart Governor: automatically shed SD sidecars whenever 2+ streams are live or disk < 7.5 GB
+        if active_count >= 2 or (free_disk > 0 and free_disk < MULTI_STREAM_SD_MIN_FREE_BYTES):
+            _shed_running_sd_sidecars(cur_users, f"live={active_count}, free={free_disk/1e9:.1f}GB")
+
+        # Smart Governor: surgical largest-first disk relief (flush ONLY the biggest active stream if disk < 5.5 GB)
+        disk_relief_target = None
+        now_loop = time.time()
+        if (
+            active_sizes
+            and free_disk > 0
+            and free_disk < DISK_RELIEF_THRESHOLD_BYTES
+            and (now_loop - last_disk_relief_ts) >= DISK_RELIEF_COOLDOWN_SEC
+        ):
+            biggest_u = max(active_sizes, key=active_sizes.get)
+            if active_sizes[biggest_u] >= 150_000_000:
+                disk_relief_target = biggest_u
+                last_disk_relief_ts = now_loop
+                print(
+                    f"[governor] Disk low ({free_disk/1e9:.1f}GB) -> surgical flush on largest stream @{biggest_u} "
+                    f"({active_sizes[biggest_u]/1e6:.0f} MB); other streams uninterrupted.",
+                    flush=True,
+                )
 
         manual_snap = False
-        now_loop = time.time()
-        if any_active_stream and (now_loop - last_snapshot_poll) >= SNAPSHOT_POLL_INTERVAL_SEC:
+        if active_count > 0 and (now_loop - last_snapshot_poll) >= SNAPSHOT_POLL_INTERVAL_SEC:
             last_snapshot_poll = now_loop
             latest_snap_id = _get_latest_snapshot_run_id(start_global)
             if latest_snap_id and latest_snap_id > last_handled_snapshot_id:
@@ -540,7 +638,12 @@ def main() -> None:
 
         for u in cur_users:
             try:
-                tick_user(u, manual_snapshot_requested=manual_snap)
+                tick_user(
+                    u,
+                    manual_snapshot_requested=manual_snap,
+                    active_count=active_count,
+                    disk_relief_target=disk_relief_target,
+                )
             except Exception:
                 traceback.print_exc()
         time.sleep(2)
@@ -553,7 +656,7 @@ def main() -> None:
         graceful_stop(state[u]["proc"], active_file=state[u].get("active_flv"))
         seal_and_detach_active(state[u])
 
-    release_mgr.join_all(timeout_per_thread=600)
+    release_mgr.join_all(timeout_per_thread=900)
 
     for _ in range(2):
         pending = False
