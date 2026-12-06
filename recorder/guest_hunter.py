@@ -115,7 +115,8 @@ class GuestHunter:
             "valid_scans": 0,
             "rooms": 0,
             "guests": 0,
-            "uid_resolved": bool(preset_uids),
+            "uid_resolved": len(self.target_user_ids) >= len(CORE_TARGETS),
+            "feed_blocked": False,
             "last_err": "",
         }
 
@@ -156,7 +157,6 @@ class GuestHunter:
                     uid = str(user.get("id") or user.get("uid") or "").strip()
                     if uid.isdigit() and len(uid) >= 6:
                         self.target_user_ids[target] = uid
-                        self.stats["uid_resolved"] = True
                         print(f"[guest_hunter] Resolved {target} user_id={uid}", flush=True)
                         continue
             except Exception:
@@ -169,10 +169,10 @@ class GuestHunter:
                         m = re.search(rf'"id":"(\d{{6,}})"[^}}]{{0,400}}?"uniqueId":"{re.escape(target)}"', r.text, re.I)
                     if m:
                         self.target_user_ids[target] = m.group(1)
-                        self.stats["uid_resolved"] = True
                         print(f"[guest_hunter] Resolved {target} user_id={m.group(1)} (profile)", flush=True)
             except Exception:
                 pass
+        self.stats["uid_resolved"] = len(self.target_user_ids) >= len(CORE_TARGETS)
 
     def _matches_target(self, room: dict) -> str | None:
         uids_str, uids_num = extract_linkmic_guest_identities(room)
@@ -254,6 +254,7 @@ class GuestHunter:
                 detected_now: dict[str, str] = {}
                 confirmed_hosts_checked: set[str] = set()
                 non_empty_feed_hits = 0
+                feed_blocked_hits = 0
                 deep_probe_candidates: list[tuple[str, str]] = []
                 seen_deep: set[str] = set()
 
@@ -276,7 +277,8 @@ class GuestHunter:
                             except Exception:
                                 self.stats["cookie_status"] = "invalid"
 
-                        if not self.stats["uid_resolved"] or cycle % 30 == 0:
+                        # Immediately resolve any missing target user_ids on cycle 1 instead of waiting 30 cycles
+                        if len(self.target_user_ids) < len(CORE_TARGETS) or cycle % 30 == 0:
                             self._resolve_target_user_ids(sess)
 
                         # 1) Following live feeds
@@ -286,6 +288,9 @@ class GuestHunter:
                                     "https://webcast.tiktok.com/webcast/feed/",
                                     params=self._base_params(ep),
                                 )
+                                if r.status_code in (401, 403):
+                                    feed_blocked_hits += 1
+                                    continue
                                 if r.status_code != 200 or not r.content:
                                     continue
                                 items = r.json().get("data") or []
@@ -312,6 +317,8 @@ class GuestHunter:
                                             deep_probe_candidates.append((host_id, rid))
                             except Exception as exc:
                                 self.stats["last_err"] = type(exc).__name__
+
+                        self.stats["feed_blocked"] = (non_empty_feed_hits == 0 and feed_blocked_hits >= len(feed_endpoints))
 
                         # 1b) Deep /webcast/room/info/ inspection for LinkMic-active feed rooms
                         for host_id, rid in deep_probe_candidates[:10]:

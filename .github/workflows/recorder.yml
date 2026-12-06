@@ -74,6 +74,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           TIKTOK_COOKIES: ${{ secrets.TIKTOK_COOKIES }}
+          EULERSTREAM_API_KEY: ${{ secrets.EULERSTREAM_API_KEY }}
+          SIGN_API_KEY: ${{ secrets.EULERSTREAM_API_KEY }}
           EXTRA_HOST: ${{ inputs.extra_host || '' }}
           RUN_HOURS: ${{ inputs.hours || '5' }}
           RUN_SLOT: ${{ inputs.slot || 'A' }}

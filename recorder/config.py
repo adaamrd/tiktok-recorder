@@ -161,6 +161,13 @@ def load_known_circle_config(path: str | None = None) -> tuple[list[str], dict[s
             t_uid = str(data.get("target_user_id") or "").strip()
             if t_name and t_uid.isdigit() and len(t_uid) >= 6:
                 preset_uids[t_name] = t_uid
+            uid_map = data.get("target_user_ids")
+            if isinstance(uid_map, dict):
+                for k, v in uid_map.items():
+                    uname = str(k or "").strip().lstrip("@").lower()
+                    uid_s = str(v or "").strip()
+                    if uname and uid_s.isdigit() and len(uid_s) >= 6:
+                        preset_uids[uname] = uid_s
         return cleaned, preset_uids
     except Exception:
         return [], {}

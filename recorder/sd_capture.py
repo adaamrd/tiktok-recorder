@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -12,16 +13,30 @@ ORIGIN_PRIORITY = ("origin", "or4", "uhd_60", "hd_60", "hd")
 MAX_SD_BYTES = 1_500_000_000
 
 
-def _extract_sd_stream_url(live_room: dict) -> tuple[str | None, bool]:
+def _extract_sd_stream_url(room_obj: dict) -> tuple[str | None, bool]:
     """Return (sd_url, is_hls) distinct from Origin and never audio-only (ao)."""
-    if not isinstance(live_room, dict):
+    if not isinstance(room_obj, dict):
         return None, False
 
     stream_data_str = (
-        ((live_room.get("streamData") or {}).get("pull_data") or {}).get("stream_data")
-        or (((live_room.get("stream_url") or {}).get("live_core_sdk_data") or {}).get("pull_data") or {}).get("stream_data")
+        ((room_obj.get("streamData") or {}).get("pull_data") or {}).get("stream_data")
+        or (((room_obj.get("stream_url") or {}).get("live_core_sdk_data") or {}).get("pull_data") or {}).get("stream_data")
+        or (((room_obj.get("live_core_sdk_data") or {}).get("pull_data") or {}).get("stream_data"))
     )
     origin_urls: set[str] = set()
+    stream_url_obj = room_obj.get("stream_url") or {}
+    if isinstance(stream_url_obj, dict):
+        flv_pull_pre = stream_url_obj.get("flv_pull_url") or {}
+        if isinstance(flv_pull_pre, dict):
+            for ok in ("FULL_HD1", "HD1", "ORIGIN", "origin", "full_hd1"):
+                if flv_pull_pre.get(ok):
+                    origin_urls.add(str(flv_pull_pre[ok]))
+        hls_pull_pre = stream_url_obj.get("hls_pull_url_map") or {}
+        if isinstance(hls_pull_pre, dict):
+            for ok in ("FULL_HD1", "HD1", "ORIGIN", "origin", "full_hd1"):
+                if hls_pull_pre.get(ok):
+                    origin_urls.add(str(hls_pull_pre[ok]))
+
     if isinstance(stream_data_str, str) and stream_data_str.strip():
         try:
             parsed = json.loads(stream_data_str)
@@ -45,12 +60,19 @@ def _extract_sd_stream_url(live_room: dict) -> tuple[str | None, bool]:
         except Exception:
             pass
 
-    flv_pull = (live_room.get("stream_url") or {}).get("flv_pull_url") or {}
-    if isinstance(flv_pull, dict):
-        for k in ("SD1", "SD2", "sd1", "sd2"):
-            u = flv_pull.get(k)
-            if u and str(u) not in origin_urls:
-                return str(u), False
+    if isinstance(stream_url_obj, dict):
+        flv_pull = stream_url_obj.get("flv_pull_url") or {}
+        if isinstance(flv_pull, dict):
+            for k in ("SD1", "SD2", "LD", "sd1", "sd2", "sd", "ld"):
+                u = flv_pull.get(k)
+                if u and str(u) not in origin_urls:
+                    return str(u), False
+        hls_pull = stream_url_obj.get("hls_pull_url_map") or {}
+        if isinstance(hls_pull, dict):
+            for k in ("SD1", "SD2", "LD", "sd1", "sd2", "sd", "ld"):
+                u = hls_pull.get(k)
+                if u and str(u) not in origin_urls:
+                    return str(u), True
     return None, False
 
 
@@ -94,7 +116,7 @@ class SDCapture:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=wait_sec)
 
-    def _fetch_sd_url(self) -> tuple[str | None, bool]:
+    def _fetch_sd_url_once(self) -> tuple[str | None, bool]:
         try:
             from curl_cffi import requests as cf_requests
         except Exception:
@@ -104,15 +126,15 @@ class SDCapture:
             "Referer": f"https://www.tiktok.com/@{self.username}/live",
             "x-tt-target-idc": self.idc,
         }
-        params = {
+        base_params = {
             "aid": "1988",
             "app_name": "tiktok_web",
             "device_platform": "web_pc",
-            "sourceType": "54",
-            "uniqueId": self.username,
         }
         if self.ms_token:
-            params["msToken"] = self.ms_token
+            base_params["msToken"] = self.ms_token
+
+        room_id = ""
         try:
             with cf_requests.Session(
                 impersonate="chrome",
@@ -120,16 +142,65 @@ class SDCapture:
                 cookies=self.cookie_jar,
                 timeout=15,
             ) as sess:
-                r = sess.get("https://www.tiktok.com/api-live/user/room/", params=params)
-                if r.status_code != 200 or not r.content:
-                    return None, False
-                data = r.json().get("data") or {}
-                live_room = data.get("liveRoom") or {}
-                if live_room.get("status") != 2:
-                    return None, False
-                return _extract_sd_stream_url(live_room)
+                # 1) Primary web room endpoint
+                try:
+                    p1 = dict(base_params, sourceType="54", uniqueId=self.username)
+                    r = sess.get("https://www.tiktok.com/api-live/user/room/", params=p1)
+                    if r.status_code == 200 and r.content:
+                        data = r.json().get("data") or {}
+                        live_room = data.get("liveRoom") or {}
+                        room_id = str(
+                            live_room.get("roomId")
+                            or (data.get("user") or {}).get("roomId")
+                            or ""
+                        ).strip()
+                        if live_room.get("status") == 2:
+                            u, is_hls = _extract_sd_stream_url(live_room)
+                            if u:
+                                return u, is_hls
+                except Exception:
+                    pass
+
+                # 2) Fallback: resolve roomId from live page HTML if api-live omitted it
+                if not room_id or room_id == "0":
+                    try:
+                        hp = sess.get(f"https://www.tiktok.com/@{self.username}/live")
+                        if hp.status_code == 200 and hp.text:
+                            m = re.search(r'"roomId":"(\d{6,})"', hp.text)
+                            if not m:
+                                m = re.search(r'room_id=(\d{6,})', hp.text)
+                            if m:
+                                room_id = m.group(1)
+                    except Exception:
+                        pass
+
+                # 3) Fallback: webcast/room/info exposes flv_pull_url & full live_core_sdk_data
+                if room_id and room_id != "0" and room_id.isdigit():
+                    try:
+                        p2 = dict(base_params, room_id=room_id)
+                        rr = sess.get("https://webcast.tiktok.com/webcast/room/info/", params=p2)
+                        if rr.status_code == 200 and rr.content:
+                            room_data = rr.json().get("data")
+                            if isinstance(room_data, dict):
+                                u, is_hls = _extract_sd_stream_url(room_data)
+                                if u:
+                                    return u, is_hls
+                    except Exception:
+                        pass
         except Exception:
             return None, False
+        return None, False
+
+    def _fetch_sd_url(self) -> tuple[str | None, bool]:
+        sd_url, is_hls = self._fetch_sd_url_once()
+        if sd_url or self.stop_event.is_set():
+            return sd_url, is_hls
+        # One short retry after 5s in case stream metadata was still warming up
+        for _ in range(5):
+            if self.stop_event.is_set():
+                return None, False
+            time.sleep(1)
+        return self._fetch_sd_url_once()
 
     def _run(self) -> None:
         if self.stop_event.is_set():

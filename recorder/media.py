@@ -13,7 +13,7 @@ from recorder.config import (
     TARGET_SEGMENT_BYTES,
 )
 
-MIN_VALID_THUMB_BYTES = 20_000
+MIN_VALID_THUMB_BYTES = 10_000
 MIN_VALID_AUDIO_BYTES = 50_000
 RAW_SUFFIXES = ("_flv.mp4", "_hls.ts")
 
@@ -501,7 +501,7 @@ def remux_preview_snapshot(active_raw: str, work_dir: str, out_mp4: str, timeout
 
 
 def generate_sprite_sheet(mp4_path: str, out_jpg: str, timeout: int = 180) -> bool:
-    """Generate 10x10 preview sprite quickly by decoding keyframes only (-skip_frame nokey)."""
+    """Generate 10x10 preview sprite quickly with PTS normalization and noref fallback."""
     if not mp4_path or not os.path.exists(mp4_path):
         return False
     meta = ffprobe_info(mp4_path)
@@ -510,6 +510,7 @@ def generate_sprite_sheet(mp4_path: str, out_jpg: str, timeout: int = 180) -> bo
         dur = 600.0
     interval = max(1.0, dur / 100.0)
     vf = (
+        "setpts=PTS-STARTPTS,"
         f"fps=1/{interval:.3f},"
         "scale=100:140:force_original_aspect_ratio=decrease,"
         "pad=100:140:(ow-iw)/2:(oh-ih)/2,"
@@ -519,6 +520,7 @@ def generate_sprite_sheet(mp4_path: str, out_jpg: str, timeout: int = 180) -> bo
     def _run(extra_input_args: list[str], tmo: int) -> bool:
         cmd = [
             "ffmpeg", "-y",
+            "-err_detect", "ignore_err",
             *extra_input_args,
             "-i", mp4_path,
             "-an", "-sn", "-dn",
@@ -546,7 +548,11 @@ def generate_sprite_sheet(mp4_path: str, out_jpg: str, timeout: int = 180) -> bo
     if _run(["-skip_frame", "nokey"], timeout):
         return True
 
-    if dur < 900.0 and _run([], 90):
+    # Fast fallback: decode reference frames only (works when nokey yields empty/corrupt tiles)
+    if _run(["-skip_frame", "noref"], max(150, timeout)):
+        return True
+
+    if dur < 1200.0 and _run([], 100):
         return True
 
     if os.path.exists(out_jpg) and os.path.getsize(out_jpg) < MIN_VALID_THUMB_BYTES:
