@@ -43,6 +43,8 @@ state: dict[str, dict] = {}
 state_lock = threading.Lock()
 users_list: list[str] = []
 
+HANDOFF_LEAD_SEC = 55
+
 
 def _handle_signal(signum, frame):
     global stop_requested
@@ -113,6 +115,46 @@ def _get_latest_snapshot_run_id(since_ts: float) -> int | None:
     return None
 
 
+def _dispatch_successor_early() -> bool:
+    """Make-before-break handoff: launch the next 5h runner ~55s before this run stops recording."""
+    try:
+        hours = float(os.environ.get("RUN_HOURS", "5"))
+    except Exception:
+        hours = 5.0
+    if hours < 4.7:
+        return True
+    my_run_id = str(os.environ.get("GITHUB_RUN_ID", "")).strip()
+    extra_host = os.environ.get("EXTRA_HOST", "").strip()
+    try:
+        r = subprocess.run(
+            ["gh", "run", "list", "--workflow=recorder.yml", "--limit", "15", "--json", "databaseId,status"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            runs = json.loads(r.stdout)
+            other_active = [
+                x for x in runs
+                if str(x.get("databaseId", "")) != my_run_id
+                and x.get("status") in ("in_progress", "queued", "waiting", "pending")
+            ]
+            if other_active:
+                print("[main] Successor run already active/queued; skipping early dispatch.", flush=True)
+                return True
+        cmd = ["gh", "workflow", "run", "recorder.yml", "-f", "hours=5"]
+        if extra_host:
+            cmd.extend(["-f", f"extra_host={extra_host}"])
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        if res.returncode == 0:
+            print("[main] Dispatched make-before-break successor run (~55s before handoff).", flush=True)
+            return True
+        print(f"[main] Early successor dispatch warning: {res.stderr.strip()}", flush=True)
+    except Exception as exc:
+        print(f"[main] Early successor dispatch error: {exc}", flush=True)
+    return False
+
+
 def spawn_recorder_proc(u: str, u_dir: str) -> subprocess.Popen:
     cmd = [
         os.path.expanduser("~/.local/bin/uv"), "run", "python", "src/main.py",
@@ -123,10 +165,14 @@ def spawn_recorder_proc(u: str, u_dir: str) -> subprocess.Popen:
     return subprocess.Popen(cmd, cwd="tiktok-live-recorder", env=clean_env, start_new_session=True)
 
 
-def graceful_stop(proc: subprocess.Popen | None, wait_sec: int = 20) -> None:
+def graceful_stop(proc: subprocess.Popen | None, wait_sec: float = 2.5) -> None:
+    """
+    Flush active FLV via brief SIGINT (<=2.5s), then immediately SIGTERM so -mode automatic
+    cannot loop and create a bogus 1.5 MB post-interrupt fragment.
+    """
     if not proc or proc.poll() is not None:
         return
-    for sig, tmo in ((signal.SIGINT, wait_sec), (signal.SIGTERM, 8), (signal.SIGKILL, 3)):
+    for sig, tmo in ((signal.SIGINT, wait_sec), (signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
         if proc.poll() is not None:
             return
         try:
@@ -235,6 +281,7 @@ def main() -> None:
     start_global = time.time()
     last_snapshot_poll = 0.0
     last_handled_snapshot_id = _get_latest_snapshot_run_id(0.0) or 0
+    successor_dispatched = False
 
     def _persist_guest_meta(u_dir: str, guest_of: str | None) -> None:
         if not guest_of:
@@ -437,6 +484,10 @@ def main() -> None:
     print(f"[main] Started continuous zero-gap multi-quality recorder for {users_list} (max {max_sec}s)", flush=True)
 
     while (time.time() - start_global) < max_sec and not stop_requested:
+        elapsed_global = time.time() - start_global
+        if not successor_dispatched and (max_sec - elapsed_global) <= HANDOFF_LEAD_SEC:
+            successor_dispatched = _dispatch_successor_early()
+
         with state_lock:
             cur_users = list(users_list)
             any_active_stream = any(state.get(x, {}).get("active_flv") for x in cur_users)

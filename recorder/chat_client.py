@@ -120,22 +120,58 @@ def start_chat_thread(
         LinkMicArmiesEvent,
         RoomUserSeqEvent,
     )
+    try:
+        from TikTokLive.events import ConnectEvent
+    except Exception:
+        ConnectEvent = None
 
     def should_stop() -> bool:
         return bool(st.get("stopped") or is_global_stop())
 
+    def is_stream_active() -> bool:
+        return bool(st.get("active_flv") and st.get("start"))
+
     def run_loop() -> None:
         last_err_log = 0.0
         use_auth = False
+        auth_disabled = False
+        backoff_sec = 12
+        last_stream_id: str | None = None
+
         while not should_stop():
+            # Gate strictly on an active video recording: zero EulerStream requests while offline
+            if not is_stream_active():
+                time.sleep(1.0)
+                continue
+
+            cur_stream_id = st.get("active_flv")
+            if cur_stream_id != last_stream_id:
+                last_stream_id = cur_stream_id
+                backoff_sec = 12
+                use_auth = False
+                auth_disabled = False
+
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             client = TikTokLiveClient(unique_id=f"@{username}")
             if use_auth and sid:
                 inject_tiktok_live_cookies(client, cookie_jar, sid, idc)
 
+            connected_once = False
+
+            if ConnectEvent is not None:
+                @client.on(ConnectEvent)
+                async def on_connect(event):
+                    nonlocal connected_once, backoff_sec
+                    connected_once = True
+                    backoff_sec = 12
+                    print(f"[chat:{username}] Connected live chat (auth={use_auth})", flush=True)
+
             @client.on(CommentEvent)
             async def on_comment(event: CommentEvent):
+                nonlocal connected_once, backoff_sec
+                connected_once = True
+                backoff_sec = 12
                 with st["lock"]:
                     nick = getattr(event.user, "nickname", "User")
                     text = clean_emojis(getattr(event, "comment", ""))
@@ -150,6 +186,9 @@ def start_chat_thread(
 
             @client.on(GiftEvent)
             async def on_gift(event: GiftEvent):
+                nonlocal connected_once, backoff_sec
+                connected_once = True
+                backoff_sec = 12
                 with st["lock"]:
                     if getattr(event.gift, "streakable", False) and not getattr(event, "repeat_end", True):
                         return
@@ -224,8 +263,15 @@ def start_chat_thread(
 
             async def _run_session():
                 async def _watch_stop():
+                    inactive_secs = 0
                     while not should_stop():
                         await asyncio.sleep(1.0)
+                        if is_stream_active():
+                            inactive_secs = 0
+                        else:
+                            inactive_secs += 1
+                            if inactive_secs >= 8:
+                                break
                     if getattr(client, "connected", False):
                         try:
                             await client.disconnect()
@@ -256,21 +302,43 @@ def start_chat_thread(
                         except Exception:
                             pass
 
+            sleep_sec = 12
             try:
                 loop.run_until_complete(_run_session())
+                if connected_once:
+                    backoff_sec = 12
             except Exception as exc:
                 ename = type(exc).__name__
                 emsg = f"{ename} {exc}".lower()
-                if not use_auth and sid and any(k in emsg for k in ("age", "restricted", "login", "private", "4003110")):
+                is_rate_limit = any(
+                    k in emsg for k in ("ratelimit", "rate_limit", "rate limit", "429", "signapierror", "signature")
+                )
+                if is_rate_limit:
+                    # Never flip auth on rate-limit errors; back off cleanly so EulerStream quota resets
+                    backoff_sec = min(300, max(65, backoff_sec * 2))
+                    sleep_sec = backoff_sec
+                elif (
+                    not use_auth
+                    and not auth_disabled
+                    and sid
+                    and any(k in emsg for k in ("agerestricted", "age_restricted", "age-restricted", "4003110", "must be logged in", "login required"))
+                ):
                     use_auth = True
+                    sleep_sec = 15
                     print(f"[chat:{username}] Stream requires login/age-gate ({ename}); switching to authenticated session.", flush=True)
-                elif use_auth and any(k in emsg for k in ("authenticated", "whitelist", "401", "403", "sign", "session")):
+                elif use_auth and any(k in emsg for k in ("authenticated", "whitelist", "401", "403", "session")):
                     use_auth = False
-                    print(f"[chat:{username}] Authenticated WS rejected ({ename}); falling back to public mode.", flush=True)
+                    auth_disabled = True
+                    sleep_sec = 20
+                    print(f"[chat:{username}] Authenticated WS rejected ({ename}); staying in public mode.", flush=True)
+                else:
+                    backoff_sec = min(90, max(15, int(backoff_sec * 1.5)))
+                    sleep_sec = backoff_sec
+
                 now = time.time()
                 if now - last_err_log > 120:
                     last_err_log = now
-                    print(f"[chat:{username}] reconnect ({ename}, auth={use_auth})", flush=True)
+                    print(f"[chat:{username}] reconnect ({ename}, auth={use_auth}, wait={sleep_sec}s)", flush=True)
             finally:
                 try:
                     pending = asyncio.all_tasks(loop)
@@ -284,8 +352,10 @@ def start_chat_thread(
                 finally:
                     loop.close()
 
-            if not should_stop():
-                time.sleep(12)
+            for _ in range(int(sleep_sec)):
+                if should_stop() or not is_stream_active():
+                    break
+                time.sleep(1.0)
 
     t = threading.Thread(target=run_loop, daemon=True, name=f"chat-{username}")
     st["chat_thread"] = t

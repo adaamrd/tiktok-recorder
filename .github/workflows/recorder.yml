@@ -22,9 +22,6 @@ jobs:
   unified_recorder:
     runs-on: ubuntu-latest
     timeout-minutes: 350
-    concurrency:
-      group: unified-tiktok-recorder
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
 
@@ -41,7 +38,7 @@ jobs:
           cd ..
           PYTHONPATH=. ./tiktok-live-recorder/.venv/bin/python -m recorder.video_patch
 
-      - name: Run Recorder (f_oody7 + Guest Hunter)
+      - name: Run Recorder (f_oody7 + 54.8q + Guest Hunter)
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -57,10 +54,8 @@ jobs:
           REPO: ${{ github.repository }}
           TIKTOK_COOKIES: ${{ secrets.TIKTOK_COOKIES }}
         run: |
-          pkill -INT -f 'src/main.py -user' || true
-          sleep 8
           pkill -TERM -f 'src/main.py -user' || true
-          sleep 2
+          sleep 3
           [ -x ./tiktok-live-recorder/.venv/bin/python ] && FLUSH_ONLY=1 PYTHONPATH=. ./tiktok-live-recorder/.venv/bin/python -m recorder.main
 
       - name: Trigger Successor Run
@@ -68,6 +63,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EXTRA_HOST: ${{ inputs.extra_host || '' }}
+          ME_RUN_ID: ${{ github.run_id }}
         run: |
-          BUSY=$(gh run list --workflow=recorder.yml --limit 15 --json status --jq '[.[] | select(.status=="queued" or .status=="waiting" or .status=="pending")] | length' 2>/dev/null || echo "0")
-          [ "${BUSY:-0}" -eq 0 ] && gh workflow run recorder.yml -f hours=5 -f extra_host="$EXTRA_HOST" || true
+          OTHER_BUSY=$(gh run list --workflow=recorder.yml --limit 15 --json databaseId,status --jq "[.[] | select((.databaseId | tostring) != \"$ME_RUN_ID\" and (.status==\"in_progress\" or .status==\"queued\" or .status==\"waiting\" or .status==\"pending\"))] | length" 2>/dev/null || echo "0")
+          [ "${OTHER_BUSY:-0}" -eq 0 ] && gh workflow run recorder.yml -f hours=5 -f extra_host="$EXTRA_HOST" || true
