@@ -3,16 +3,16 @@ name: Cleanup Releases & Rebuild Player
 on:
   workflow_dispatch:
     inputs:
-      keep_tag:
-        description: 'Release tag to keep'
+      delete_tags:
+        description: 'Comma-separated exact release tags to delete (leave empty to delete none)'
         required: false
-        default: 'v-f_oody7-1796256891'
+        default: ''
         type: string
-      rebuild_player:
-        description: 'Rebuild TikTok_Player.html and missing thumbs.jpg for keep_tag'
+      rebuild_tags:
+        description: 'Comma-separated release tags to rebuild TikTok_Player.html & missing thumbs'
         required: false
-        default: true
-        type: boolean
+        default: ''
+        type: string
 
 permissions:
   contents: write
@@ -31,11 +31,11 @@ jobs:
       - name: Ensure FFmpeg Available
         run: command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y ffmpeg)
 
-      - name: Cleanup Old Releases & Rebuild Target Release
+      - name: Run Safe Release Maintenance
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           REPO: ${{ github.repository }}
-          KEEP_TAG: ${{ inputs.keep_tag || 'v-f_oody7-1796256891' }}
-          REBUILD_PLAYER: ${{ inputs.rebuild_player }}
+          DELETE_TAGS: ${{ inputs.delete_tags }}
+          REBUILD_TAGS: ${{ inputs.rebuild_tags }}
         run: PYTHONPATH=. python3 scripts/cleanup_releases.py
