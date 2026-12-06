@@ -144,6 +144,15 @@ def start_chat_thread(
         RoomUserSeqEvent,
     )
 
+    sign_key = (os.environ.get("EULERSTREAM_API_KEY") or os.environ.get("SIGN_API_KEY") or "").strip()
+    if sign_key:
+        os.environ["SIGN_API_KEY"] = sign_key
+        try:
+            from TikTokLive.client.web.web_settings import WebDefaults
+            WebDefaults.tiktok_sign_api_key = sign_key
+        except Exception:
+            pass
+
     def should_stop() -> bool:
         return bool(st.get("stopped") or is_global_stop())
 
