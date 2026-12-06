@@ -113,7 +113,7 @@ def strict_verify_mp4(raw_path: str | None, mp4_path: str) -> bool:
 
 
 def remux_flv_to_mp4(raw_path: str, out_mp4: str, timeout: int = 900) -> bool:
-    """Single atomic remux (FLV or HLS TS) to FastStart MP4 starting cleanly at 0.000s."""
+    """Single atomic remux (FLV or HLS TS) to FastStart MP4 using only safe, non-destructive flags."""
     if not raw_path or not os.path.exists(raw_path) or os.path.getsize(raw_path) < MIN_VIDEO_BYTES:
         return False
     tmp_mp4 = f"{out_mp4}.{os.getpid()}.part.mp4"
@@ -165,6 +165,7 @@ def extract_audio_m4a(mp4_path: str, out_m4a: str, timeout: int = 120) -> bool:
         "-vn",
         "-map", "0:a:0",
         "-c:a", "copy",
+        "-avoid_negative_ts", "make_zero",
         "-movflags", "+faststart",
         "-f", "mp4",
         tmp_m4a,
@@ -246,7 +247,7 @@ def remux_sd_segment(
 
 
 def _run_keyframe_segment_split(raw_path: str, out_dir: str, tmp_stem: str, seg_time: int, timeout: int = 1200) -> list[dict]:
-    """Split raw stream into exact keyframe-aligned FastStart MP4 parts (0.00s gap, 0.000s start PTS)."""
+    """Split raw stream into exact keyframe-aligned FastStart MP4 parts (0.00s gap, 0-based PTS)."""
     csv_path = os.path.join(out_dir, f"{tmp_stem}.{os.getpid()}.segments.csv")
     seg_pattern = os.path.join(out_dir, f"{tmp_stem}_p%02d.{os.getpid()}.part.mp4")
     cmd = [

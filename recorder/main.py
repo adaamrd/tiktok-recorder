@@ -38,12 +38,12 @@ from recorder.media import (
 from recorder.release_manager import ReleaseManager
 from recorder.sd_capture import SDCapture
 
+HANDOFF_LEAD_SEC = 75
+
 stop_requested = False
 state: dict[str, dict] = {}
 state_lock = threading.Lock()
 users_list: list[str] = []
-
-HANDOFF_LEAD_SEC = 55
 
 
 def _handle_signal(signum, frame):
@@ -115,17 +115,14 @@ def _get_latest_snapshot_run_id(since_ts: float) -> int | None:
     return None
 
 
-def _dispatch_successor_early() -> bool:
-    """Make-before-break handoff: launch the next 5h runner ~55s before this run stops recording."""
+def _dispatch_overlap_successor() -> None:
+    """Start next runner on alternate A/B slot ~75s before cycle end to eliminate handoff gap."""
     try:
-        hours = float(os.environ.get("RUN_HOURS", "5"))
-    except Exception:
-        hours = 5.0
-    if hours < 4.7:
-        return True
-    my_run_id = str(os.environ.get("GITHUB_RUN_ID", "")).strip()
-    extra_host = os.environ.get("EXTRA_HOST", "").strip()
-    try:
+        cur_run_id = int(os.environ.get("GITHUB_RUN_ID") or 0)
+        cur_slot = (os.environ.get("RUN_SLOT") or "A").strip().upper()
+        next_slot = "B" if cur_slot == "A" else "A"
+        extra_host = (os.environ.get("EXTRA_HOST") or "").strip()
+
         r = subprocess.run(
             ["gh", "run", "list", "--workflow=recorder.yml", "--limit", "15", "--json", "databaseId,status"],
             capture_output=True,
@@ -136,23 +133,27 @@ def _dispatch_successor_early() -> bool:
             runs = json.loads(r.stdout)
             other_active = [
                 x for x in runs
-                if str(x.get("databaseId", "")) != my_run_id
+                if int(x.get("databaseId") or 0) != cur_run_id
                 and x.get("status") in ("in_progress", "queued", "waiting", "pending")
             ]
             if other_active:
-                print("[main] Successor run already active/queued; skipping early dispatch.", flush=True)
-                return True
-        cmd = ["gh", "workflow", "run", "recorder.yml", "-f", "hours=5"]
-        if extra_host:
-            cmd.extend(["-f", f"extra_host={extra_host}"])
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+                print(f"[main] Successor already active/queued ({len(other_active)}); skipping overlap dispatch.", flush=True)
+                return
+
+        cmd = [
+            "gh", "workflow", "run", "recorder.yml",
+            "-f", "hours=5",
+            "-f", f"extra_host={extra_host}",
+            "-f", f"slot={next_slot}",
+            "-f", f"handoff_from={cur_run_id}",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
         if res.returncode == 0:
-            print("[main] Dispatched make-before-break successor run (~55s before handoff).", flush=True)
-            return True
-        print(f"[main] Early successor dispatch warning: {res.stderr.strip()}", flush=True)
+            print(f"[main] Dispatched zero-gap overlap successor on slot {next_slot} (~{HANDOFF_LEAD_SEC}s lead).", flush=True)
+        else:
+            print(f"[main] Overlap dispatch warning: {(res.stderr or '').strip()}", flush=True)
     except Exception as exc:
-        print(f"[main] Early successor dispatch error: {exc}", flush=True)
-    return False
+        print(f"[main] Overlap dispatch error: {exc}", flush=True)
 
 
 def spawn_recorder_proc(u: str, u_dir: str) -> subprocess.Popen:
@@ -165,21 +166,42 @@ def spawn_recorder_proc(u: str, u_dir: str) -> subprocess.Popen:
     return subprocess.Popen(cmd, cwd="tiktok-live-recorder", env=clean_env, start_new_session=True)
 
 
-def graceful_stop(proc: subprocess.Popen | None, wait_sec: float = 2.5) -> None:
-    """
-    Flush active FLV via brief SIGINT (<=2.5s), then immediately SIGTERM so -mode automatic
-    cannot loop and create a bogus 1.5 MB post-interrupt fragment.
-    """
+def graceful_stop(proc: subprocess.Popen | None, active_file: str | None = None, wait_sec: int = 8) -> None:
+    """Flush active FLV/TS via SIGINT then immediately terminate -mode automatic before it spawns a junk clip."""
     if not proc or proc.poll() is not None:
         return
-    for sig, tmo in ((signal.SIGINT, wait_sec), (signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
+    try:
+        os.killpg(proc.pid, signal.SIGINT)
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+    t0 = time.time()
+    deadline = t0 + min(wait_sec, 6)
+    closed_at = None
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            return
+        if active_file:
+            if not _is_file_open_by_pid(proc.pid, active_file):
+                if closed_at is None:
+                    closed_at = time.time()
+                elif time.time() - closed_at >= 0.6:
+                    break
+        elif time.time() - t0 >= 1.5:
+            break
+        time.sleep(0.25)
+
+    for sig, tmo in ((signal.SIGTERM, 5), (signal.SIGKILL, 3)):
         if proc.poll() is not None:
             return
         try:
             os.killpg(proc.pid, sig)
         except Exception:
             try:
-                proc.terminate()
+                proc.kill()
             except Exception:
                 pass
         try:
@@ -281,7 +303,6 @@ def main() -> None:
     start_global = time.time()
     last_snapshot_poll = 0.0
     last_handled_snapshot_id = _get_latest_snapshot_run_id(0.0) or 0
-    successor_dispatched = False
 
     def _persist_guest_meta(u_dir: str, guest_of: str | None) -> None:
         if not guest_of:
@@ -357,7 +378,8 @@ def main() -> None:
                 return
             st["stopped"] = True
             proc = st.get("proc")
-        graceful_stop(proc)
+            active_f = st.get("active_flv")
+        graceful_stop(proc, active_file=active_f)
         seal_and_detach_active(st)
         for bp in collect_pending_bases(st["dir"]):
             if release_mgr:
@@ -452,7 +474,7 @@ def main() -> None:
                         f"free_gb={free_disk/1e9:.1f}, idle={idle_sec:.0f}s)",
                         flush=True,
                     )
-                    graceful_stop(st["proc"])
+                    graceful_stop(st["proc"], active_file=latest_raw)
                     finished_raw = seal_and_detach_active(st)
                     fin_bp = strip_raw_suffix(finished_raw) if finished_raw else None
                     if fin_bp:
@@ -481,12 +503,26 @@ def main() -> None:
             release_mgr.async_upload_stream(u, bp)
 
     max_sec = get_max_seconds()
-    print(f"[main] Started continuous zero-gap multi-quality recorder for {users_list} (max {max_sec}s)", flush=True)
+    try:
+        run_hours_val = float(os.environ.get("RUN_HOURS", "5"))
+    except Exception:
+        run_hours_val = 5.0
+    successor_dispatched = False
+    print(
+        f"[main] Started continuous zero-gap multi-quality recorder for {users_list} "
+        f"(slot={os.environ.get('RUN_SLOT', 'A')}, max {max_sec}s)",
+        flush=True,
+    )
 
     while (time.time() - start_global) < max_sec and not stop_requested:
         elapsed_global = time.time() - start_global
-        if not successor_dispatched and (max_sec - elapsed_global) <= HANDOFF_LEAD_SEC:
-            successor_dispatched = _dispatch_successor_early()
+        if (
+            not successor_dispatched
+            and run_hours_val >= 4.7
+            and (max_sec - elapsed_global) <= HANDOFF_LEAD_SEC
+        ):
+            successor_dispatched = True
+            threading.Thread(target=_dispatch_overlap_successor, daemon=True, name="handoff-dispatch").start()
 
         with state_lock:
             cur_users = list(users_list)
@@ -514,7 +550,7 @@ def main() -> None:
         all_users = list(state.keys())
     for u in all_users:
         state[u]["stopped"] = True
-        graceful_stop(state[u]["proc"])
+        graceful_stop(state[u]["proc"], active_file=state[u].get("active_flv"))
         seal_and_detach_active(state[u])
 
     release_mgr.join_all(timeout_per_thread=600)

@@ -13,6 +13,16 @@ on:
         required: false
         default: '5'
         type: string
+      slot:
+        description: 'مسار التسليم التبادلي (A أو B)'
+        required: false
+        default: 'A'
+        type: string
+      handoff_from:
+        description: 'معرّف التشغيل السابق للتسليم المتداخل'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
@@ -22,10 +32,30 @@ jobs:
   unified_recorder:
     runs-on: ubuntu-latest
     timeout-minutes: 350
+    concurrency:
+      group: unified-tiktok-recorder-${{ inputs.slot || 'A' }}
+      cancel-in-progress: false
     steps:
+      - name: Startup Overlap Guard
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          OTHER=$(gh run list --workflow=recorder.yml --limit 15 --json databaseId,status --jq "[.[] | select(.databaseId != ${GITHUB_RUN_ID} and (.status==\"in_progress\" or .status==\"queued\" or .status==\"waiting\"))] | length" 2>/dev/null || echo "0")
+          echo "Other active/queued recorder runs: ${OTHER:-0}"
+          if [ "${OTHER:-0}" -ge 2 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Already >=2 active runs; skipping cleanly to prevent duplicates."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.guard.outputs.skip != 'true'
 
       - name: Setup & Patch Recorder
+        if: steps.guard.outputs.skip != 'true'
         run: |
           command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
           curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -38,32 +68,37 @@ jobs:
           cd ..
           PYTHONPATH=. ./tiktok-live-recorder/.venv/bin/python -m recorder.video_patch
 
-      - name: Run Recorder (f_oody7 + 54.8q + Guest Hunter)
+      - name: Run Recorder (Core Targets + Guest Hunter)
+        if: steps.guard.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           TIKTOK_COOKIES: ${{ secrets.TIKTOK_COOKIES }}
           EXTRA_HOST: ${{ inputs.extra_host || '' }}
           RUN_HOURS: ${{ inputs.hours || '5' }}
+          RUN_SLOT: ${{ inputs.slot || 'A' }}
         run: PYTHONPATH=. ./tiktok-live-recorder/.venv/bin/python -m recorder.main
 
       - name: Safe Flush Remaining Streams
-        if: always()
+        if: always() && steps.guard.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           TIKTOK_COOKIES: ${{ secrets.TIKTOK_COOKIES }}
         run: |
+          pkill -INT -f 'src/main.py -user' || true
+          sleep 2
           pkill -TERM -f 'src/main.py -user' || true
-          sleep 3
+          sleep 2
           [ -x ./tiktok-live-recorder/.venv/bin/python ] && FLUSH_ONLY=1 PYTHONPATH=. ./tiktok-live-recorder/.venv/bin/python -m recorder.main
 
-      - name: Trigger Successor Run
-        if: ${{ always() && !cancelled() && fromJSON(inputs.hours || '5') >= 4.7 }}
+      - name: Trigger Successor Run (Safety Net)
+        if: ${{ always() && !cancelled() && steps.guard.outputs.skip != 'true' && fromJSON(inputs.hours || '5') >= 4.7 }}
         env:
           GH_TOKEN: ${{ github.token }}
           EXTRA_HOST: ${{ inputs.extra_host || '' }}
-          ME_RUN_ID: ${{ github.run_id }}
+          CUR_SLOT: ${{ inputs.slot || 'A' }}
         run: |
-          OTHER_BUSY=$(gh run list --workflow=recorder.yml --limit 15 --json databaseId,status --jq "[.[] | select((.databaseId | tostring) != \"$ME_RUN_ID\" and (.status==\"in_progress\" or .status==\"queued\" or .status==\"waiting\" or .status==\"pending\"))] | length" 2>/dev/null || echo "0")
-          [ "${OTHER_BUSY:-0}" -eq 0 ] && gh workflow run recorder.yml -f hours=5 -f extra_host="$EXTRA_HOST" || true
+          NEXT_SLOT="B"; [ "$CUR_SLOT" = "B" ] && NEXT_SLOT="A"
+          OTHER=$(gh run list --workflow=recorder.yml --limit 15 --json databaseId,status --jq "[.[] | select(.databaseId != ${GITHUB_RUN_ID} and (.status==\"in_progress\" or .status==\"queued\" or .status==\"waiting\" or .status==\"pending\"))] | length" 2>/dev/null || echo "0")
+          [ "${OTHER:-0}" -eq 0 ] && gh workflow run recorder.yml -f hours=5 -f extra_host="$EXTRA_HOST" -f slot="$NEXT_SLOT" -f handoff_from="${GITHUB_RUN_ID}" || true
