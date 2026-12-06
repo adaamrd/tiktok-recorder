@@ -162,6 +162,9 @@ def start_chat_thread(
                 time.sleep(1.5)
                 continue
 
+            if not _acquire_sign_slot(lambda: should_stop() or not has_active_stream()):
+                continue
+
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             client = TikTokLiveClient(unique_id=f"@{username}")
