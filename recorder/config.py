@@ -3,8 +3,8 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 
-CORE_TARGETS = ["f_oody7", "54.8q", "41.h2"]
-ICONS = {"f_oody7": "🟣", "54.8q": "🟡", "41.h2": "🔵"}
+CORE_TARGETS = ["f_oody7"]
+ICONS = {"f_oody7": "🟣"}
 
 REPO = os.environ.get("REPO") or os.environ.get("GH_REPO") or "adaamrd/tiktok-recorder"
 OUT_DIR = os.path.abspath("recordings")
