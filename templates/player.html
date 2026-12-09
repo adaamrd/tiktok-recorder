@@ -147,7 +147,7 @@ body.is-fs #bottom-stack { bottom: max(32px, var(--bar-bottom)); }
 #time-row { display: flex; justify-content: center; align-items: center; gap: 6px; pointer-events: none; }
 #time-display, #part-pill { background: rgba(18,18,18,0.84); border: 1px solid rgba(255,255,255,0.2); color: #fff; border-radius: 12px; padding: 2px 10px; font-size: 11px; font-weight: bold; font-variant-numeric: tabular-nums; direction: ltr; }
 #part-pill { display: none; color: #fde047; border-color: rgba(250,204,21,0.4); direction: rtl; }
-#controls-bar { height: 38px; display: flex; align-items: center; gap: 6px; padding: 0 10px; background: rgba(18,18,18,0.88); border: 1px solid rgba(255,255,255,0.18); border-radius: 19px; backdrop-filter: blur(6px); }
+#controls-bar { height: 38px; display: flex; align-items: center; gap: 6px; padding: 0 10px; background: rgba(18,18,18,0.88); border: 1px solid rgba(255,255,255,0.18); border-radius: 19px; backdrop-filter: blur(6px); direction: ltr; }
 .ctrl-icon-btn { background: none; border: none; color: #fff; font-size: 15px; cursor: pointer; padding: 2px 4px; flex-shrink: 0; line-height: 1; }
 .ctrl-icon-btn:disabled { opacity: 0.28; pointer-events: none; }
 #seek-wrap { position: relative; flex: 1; display: flex; align-items: center; direction: ltr; height: 20px; }
@@ -276,7 +276,7 @@ body.is-fs #bottom-stack { bottom: max(32px, var(--bar-bottom)); }
       <div id="seek-wrap">
         <div id="buf-track"><div id="buf-fill"></div></div>
         <div id="markers-layer"></div>
-        <input type="range" id="seek" min="0" max="18000" value="0" step="1">
+        <input type="range" id="seek" min="0" max="100" value="0" step="1">
       </div>
       <button class="ctrl-icon-btn" id="part-next-btn" onclick="stepPart(1)" title="الجزء التالي" style="display:none;">⏭️</button>
     </div>
@@ -335,7 +335,10 @@ var currentFit = 'auto';
 var hideSupporters = false;
 var chatOffset = 0;
 var wantPlay = false, retryTimer = null;
-var totalDuration = 3600;
+var totalDuration = 0;
+var metadataLoaded = false;
+var isSeeking = false;
+var seekHideTimer = null;
 var lastIdx = 0, lastPrevUpdate = 0;
 var baseSpeed = 1.0;
 var qualityPref = 'auto';
@@ -493,8 +496,9 @@ function updateQualityUI() {
 }
 
 function maybePreloadNextPart(remainingSec, durSec) {
-  if (isLocalBlob || !PLAYLIST || currentPartIdx + 1 >= PLAYLIST.length) return;
-  var threshold = (durSec && durSec < 30) ? durSec : 22;
+  if (!metadataLoaded || isLocalBlob || !PLAYLIST || currentPartIdx + 1 >= PLAYLIST.length) return;
+  if (!durSec || !isFinite(durSec) || durSec < 5) return;
+  var threshold = (durSec < 30) ? Math.min(durSec, 15) : 22;
   if (remainingSec > threshold) return;
   var nextIdx = currentPartIdx + 1;
   var nextItem = PLAYLIST[nextIdx];
@@ -541,13 +545,15 @@ function switchQualitySource(targetQ, reasonMsg) {
   var curRate = baseSpeed || 1.0;
   stallTimestamps = [];
   mediaErrRetries = 0;
+  metadataLoaded = false;
+  isSeeking = false;
   isTransitioningPart = wasPlaying;
   vid.src = newUrl;
   vid.load();
   var onMeta = function() {
     vid.removeEventListener('loadedmetadata', onMeta);
     if (resumeTime > 0.5 && vid.duration && isFinite(vid.duration)) {
-      try { vid.currentTime = Math.min(Math.max(0, vid.duration - 1), resumeTime); } catch(e){}
+      try { vid.currentTime = Math.min(Math.max(0, vid.duration - 1.5), resumeTime); } catch(e){}
     }
     vid.playbackRate = curRate;
     if (wasPlaying) vid.play().catch(function(){ isTransitioningPart = false; });
@@ -589,10 +595,9 @@ function tryAutoDowngrade() {
   if (qualityPref !== 'auto' || isLocalBlob || vid.paused) return;
   var item = getCurrentPart();
   if (!item) return;
+  // Auto mode only downgrades Origin -> SD (never silently drops video to Audio-Only)
   if (activeQuality === 'origin' && item.sd_url) {
     switchQualitySource('sd', '📶 النت بطيء — تم التبديل تلقائياً إلى SD');
-  } else if (activeQuality !== 'audio' && item.audio_url) {
-    switchQualitySource('audio', '📶 النت ضعيف جداً — تم التبديل إلى صوت فقط');
   }
 }
 
@@ -631,6 +636,8 @@ function switchPlaylistPart(idx, autoPlay, isAutoNext) {
   if (!PLAYLIST || idx < 0 || idx >= PLAYLIST.length) return;
   isLocalBlob = false;
   isTransitioningPart = !!autoPlay;
+  isSeeking = false;
+  metadataLoaded = false;
   currentPartIdx = idx;
   mediaErrRetries = 0;
   var item = PLAYLIST[idx];
@@ -648,10 +655,11 @@ function switchPlaylistPart(idx, autoPlay, isAutoNext) {
   downloadBtn.href = chosenUrl || '#';
   applyThumbUrl(item.thumb_url || '');
   EVENTS = item.events || [];
-  totalDuration = EVENTS.length > 0 ? Math.max(60, EVENTS[EVENTS.length - 1].t + 15) : 3600;
-  seek.max = totalDuration;
+  totalDuration = EVENTS.length > 0 ? Math.max(60, EVENTS[EVENTS.length - 1].t + 15) : 0;
+  seek.max = totalDuration > 0 ? totalDuration : 100;
   seek.value = 0;
   bufFill.style.width = '0%';
+  timeDisplay.textContent = '00:00:00 / --:--:-- (-00:00:00)';
   chatBox.innerHTML = '';
   pkBar.style.display = 'none';
   lastIdx = 0;
@@ -707,6 +715,18 @@ function renderPartsBar() {
 }
 
 vid.addEventListener('ended', function() {
+  if (isSeeking) return;
+  var dur = (vid.duration && isFinite(vid.duration)) ? vid.duration : 0;
+  // Guard against spurious/premature ended events (e.g. broken range fetch or unloaded metadata)
+  if (!metadataLoaded || dur < 2) {
+    isTransitioningPart = false;
+    return;
+  }
+  if (vid.currentTime < dur - 3) {
+    isTransitioningPart = false;
+    showBadge('⚠️ انقطع التحميل مؤقتاً — اضغط تشغيل للمتابعة', 2800);
+    return;
+  }
   if (PLAYLIST && currentPartIdx + 1 < PLAYLIST.length && !isLocalBlob) {
     switchPlaylistPart(currentPartIdx + 1, true, true);
   } else {
@@ -776,9 +796,12 @@ function autoAdjustAspect() {
 
 vid.addEventListener('resize', autoAdjustAspect);
 vid.addEventListener('loadedmetadata', function() {
-  if (vid.duration && isFinite(vid.duration)) {
+  if (vid.duration && isFinite(vid.duration) && vid.duration > 0) {
+    metadataLoaded = true;
     totalDuration = vid.duration;
     seek.max = totalDuration;
+    if (!isSeeking) seek.value = vid.currentTime || 0;
+    timeDisplay.textContent = fmtHMS(vid.currentTime || 0) + ' / ' + fmtHMS(totalDuration) + ' (-' + fmtHMS(Math.max(0, totalDuration - (vid.currentTime || 0))) + ')';
     renderMarkers();
   }
   vid.playbackRate = baseSpeed;
@@ -1001,6 +1024,8 @@ function showBadge(txt, ms) {
 document.getElementById('local-file').addEventListener('change', function(e) {
   if (e.target.files && e.target.files[0]) {
     isLocalBlob = true;
+    metadataLoaded = false;
+    isSeeking = false;
     audioBanner.style.display = 'none';
     updatePartNavControls();
     renderPartsBar();
@@ -1149,9 +1174,14 @@ touchZone.addEventListener('touchend', function(e) {
   var now = Date.now();
   if (Math.abs(dx) < 15 && dy < 15) {
     if (now - lastTapTime < 280) {
+      if (!metadataLoaded || !vid.duration || !isFinite(vid.duration)) {
+        showBadge('⏳ انتظر تحميل الفيديو أولاً...', 1200);
+        lastTapTime = 0;
+        return;
+      }
       var w = window.innerWidth;
       if (endX > w / 2) {
-        vid.currentTime = Math.min(vid.duration || 99999, vid.currentTime + 5);
+        vid.currentTime = Math.min(Math.max(0, vid.duration - 1), vid.currentTime + 5);
         showBadge('⏩ +5 ثوانٍ', 750);
       } else {
         vid.currentTime = Math.max(0, vid.currentTime - 5);
@@ -1239,41 +1269,73 @@ function findChatAt(sec) {
   return best ? (best.u + ': ' + best.c) : '';
 }
 
+function scheduleHideSeekPreview() {
+  if (seekHideTimer) clearTimeout(seekHideTimer);
+  seekHideTimer = setTimeout(function() { seekPreview.style.display = 'none'; }, 400);
+}
+
 seek.addEventListener('input', function() {
   wakeHUD();
-  var targetTime = parseFloat(seek.value);
+  isSeeking = true;
+  if (seekHideTimer) { clearTimeout(seekHideTimer); seekHideTimer = null; }
+  var targetTime = parseFloat(seek.value) || 0;
   var maxVal = parseFloat(seek.max) || 1;
   var pct = Math.max(0.12, Math.min(0.88, targetTime / maxVal));
   seekPreview.style.display = 'flex';
   seekPreview.style.left = (pct * 100) + '%';
-  prevTime.textContent = fmtHMS(targetTime);
-  prevChat.textContent = findChatAt(targetTime + chatOffset);
+  prevTime.textContent = metadataLoaded ? fmtHMS(targetTime) : '--:--:--';
+  prevChat.textContent = metadataLoaded ? findChatAt(targetTime + chatOffset) : '';
   if (THUMB_URL && prevSprite.style.display === 'block') {
     var idx = Math.min(99, Math.max(0, Math.floor((targetTime / maxVal) * 100)));
     var col = idx % 10, row = Math.floor(idx / 10);
     prevSprite.style.backgroundPosition = (-col * 100) + 'px ' + (-row * 140) + 'px';
-  } else if (prevVid.style.display === 'block') {
+  } else if (prevVid.style.display === 'block' && metadataLoaded) {
     var now = Date.now();
     if (now - lastPrevUpdate > 180) {
       lastPrevUpdate = now;
       try { prevVid.currentTime = targetTime; } catch(e){}
     }
   }
-  vid.currentTime = targetTime;
-  syncChatTo(targetTime + chatOffset);
 });
 
-seek.addEventListener('change', function() { setTimeout(function() { seekPreview.style.display = 'none'; }, 400); });
-seek.addEventListener('touchend', function() { setTimeout(function() { seekPreview.style.display = 'none'; }, 400); });
+function commitSeek() {
+  isSeeking = false;
+  scheduleHideSeekPreview();
+  if (!metadataLoaded || !vid.duration || !isFinite(vid.duration)) {
+    seek.value = vid.currentTime || 0;
+    showBadge('⏳ انتظر تحميل مدة الفيديو أولاً...', 1500);
+    return;
+  }
+  var rawTarget = parseFloat(seek.value) || 0;
+  var safeMax = Math.max(0, vid.duration - 1.5);
+  var clamped = Math.min(safeMax, Math.max(0, rawTarget));
+  try { vid.currentTime = clamped; } catch(e){}
+  seek.value = clamped;
+  syncChatTo(clamped + chatOffset);
+}
+
+seek.addEventListener('change', commitSeek);
+seek.addEventListener('touchend', function() {
+  if (isSeeking) commitSeek();
+  else scheduleHideSeekPreview();
+}, {passive: true});
+seek.addEventListener('mouseup', function() {
+  if (isSeeking) commitSeek();
+  else scheduleHideSeekPreview();
+});
 
 vid.addEventListener('timeupdate', function() {
   var cur = vid.currentTime;
   if (cur > 0) bigPlay.style.display = 'none';
-  seek.value = cur;
+  if (!isSeeking) seek.value = cur;
   var dur = (vid.duration && isFinite(vid.duration)) ? vid.duration : totalDuration;
-  var rem = Math.max(0, dur - cur);
-  timeDisplay.textContent = fmtHMS(cur) + ' / ' + fmtHMS(dur) + ' (-' + fmtHMS(rem) + ')';
-  maybePreloadNextPart(rem, dur);
+  if (dur > 0) {
+    var rem = Math.max(0, dur - cur);
+    timeDisplay.textContent = fmtHMS(cur) + ' / ' + fmtHMS(dur) + ' (-' + fmtHMS(rem) + ')';
+    maybePreloadNextPart(rem, dur);
+  } else {
+    timeDisplay.textContent = fmtHMS(cur) + ' / --:--:--';
+  }
   var adjCur = cur + chatOffset;
   while (lastIdx < EVENTS.length && EVENTS[lastIdx].t <= adjCur) {
     addChatRow(EVENTS[lastIdx]);
@@ -1292,12 +1354,17 @@ unpackPlaylist(PLAYLIST_GZIP_B64).then(function(pl) {
     EVENTS = p0.events || [];
     applyThumbUrl(p0.thumb_url || THUMB_URL);
     if (!vid.duration || !isFinite(vid.duration)) {
-      totalDuration = EVENTS.length > 0 ? Math.max(60, EVENTS[EVENTS.length - 1].t + 15) : 3600;
+      totalDuration = EVENTS.length > 0 ? Math.max(60, EVENTS[EVENTS.length - 1].t + 15) : 0;
+      if (totalDuration > 0) seek.max = totalDuration;
+    } else {
+      metadataLoaded = true;
+      totalDuration = vid.duration;
       seek.max = totalDuration;
     }
     activeQuality = resolveEffectiveQuality(p0);
     var initUrl = getUrlForQuality(p0, activeQuality);
     if (initUrl && vid.src !== initUrl) {
+      metadataLoaded = false;
       vid.src = initUrl;
       downloadBtn.href = initUrl;
     }
