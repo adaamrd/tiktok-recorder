@@ -1,12 +1,18 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 
 from recorder.config import REPO
-from recorder.media import MIN_VALID_THUMB_BYTES, generate_sprite_sheet
+from recorder.media import (
+    MIN_VALID_THUMB_BYTES,
+    extract_audio_m4a,
+    generate_sprite_sheet,
+    remux_and_split_if_needed,
+)
 from recorder.player_builder import build_html, load_and_merge_events
 
 
@@ -38,6 +44,79 @@ def delete_exact_releases(tags: list[str]) -> None:
     print(f"[cleanup] Deleted {deleted}/{len(tags)} specified releases.", flush=True)
 
 
+def _rescue_raw_backups_in_release(tag: str, asset_map: dict[str, int], work_dir: str) -> bool:
+    """Convert any salvage *_RAW_BACKUP.(flv|ts) assets into proper stream_*.mp4 + audio + thumbs."""
+    raw_backups = sorted(
+        n for n in asset_map
+        if n.endswith("_RAW_BACKUP.flv") or n.endswith("_RAW_BACKUP.ts")
+    )
+    if not raw_backups:
+        return False
+    changed = False
+    for rname in raw_backups:
+        stem = re.sub(r"_RAW_BACKUP\.(flv|ts)$", "", rname)
+        clean_stem = re.sub(r"^TK_[a-zA-Z0-9._]+_", "stream_", stem)
+        if not clean_stem.startswith("stream_"):
+            clean_stem = "stream_" + clean_stem
+        target_mp4_name = clean_stem + ".mp4"
+        if target_mp4_name in asset_map:
+            print(f"[rescue:{tag}] {target_mp4_name} already exists; skipping {rname}.", flush=True)
+            continue
+        print(f"[rescue:{tag}] Downloading {rname} for FastStart MP4 recovery...", flush=True)
+        dl = subprocess.run(
+            ["gh", "release", "download", tag, "-p", rname, "-D", work_dir, "--clobber"],
+            check=False,
+            timeout=600,
+        )
+        raw_local = os.path.join(work_dir, rname)
+        if dl.returncode != 0 or not os.path.exists(raw_local):
+            print(f"[rescue:{tag}] Failed downloading {rname}.", flush=True)
+            continue
+        clean_prefix = os.path.join(work_dir, clean_stem)
+        segs = remux_and_split_if_needed(raw_local, clean_prefix)
+        if not segs:
+            print(f"[rescue:{tag}] Remux failed for {rname}; keeping raw backup untouched.", flush=True)
+            try:
+                os.remove(raw_local)
+            except Exception:
+                pass
+            continue
+        all_ok = True
+        for seg in segs:
+            seg_mp4 = seg["mp4"]
+            seg_base = seg_mp4[:-4]
+            seg_thumb = seg_base + "_thumbs.jpg"
+            seg_audio = seg_base + "_audio.m4a"
+            up_v = run_gh(["release", "upload", tag, seg_mp4, "--clobber"], timeout=600)
+            if up_v.returncode != 0:
+                all_ok = False
+                print(f"[rescue:{tag}] Upload failed for {os.path.basename(seg_mp4)}: {up_v.stderr.strip()}", flush=True)
+                break
+            if extract_audio_m4a(seg_mp4, seg_audio):
+                run_gh(["release", "upload", tag, seg_audio, "--clobber"], timeout=300)
+            if generate_sprite_sheet(seg_mp4, seg_thumb):
+                run_gh(["release", "upload", tag, seg_thumb, "--clobber"], timeout=120)
+            for f in (seg_mp4, seg_audio, seg_thumb):
+                if os.path.exists(f):
+                    try:
+                        os.remove(f)
+                    except Exception:
+                        pass
+        try:
+            os.remove(raw_local)
+        except Exception:
+            pass
+        if all_ok:
+            del_raw = run_gh(["release", "delete-asset", tag, rname, "--yes"], timeout=60)
+            print(
+                f"[rescue:{tag}] Recovered {rname} -> {len(segs)} MP4 part(s); "
+                f"removed raw backup (rc={del_raw.returncode}).",
+                flush=True,
+            )
+            changed = True
+    return changed
+
+
 def rebuild_release_player(tag: str) -> None:
     vr = run_gh(["release", "view", tag, "--json", "assets"], timeout=60)
     if vr.returncode != 0 or not vr.stdout.strip():
@@ -45,16 +124,23 @@ def rebuild_release_player(tag: str) -> None:
         return
     assets = json.loads(vr.stdout).get("assets") or []
     asset_map = {a["name"]: int(a.get("size") or 0) for a in assets if a.get("name")}
-    mp4_names = sorted([
-        n for n in asset_map
-        if n.endswith(".mp4") and not n.startswith("LIVE_PREVIEW_") and not n.endswith("_sd.mp4")
-    ])
-    if not mp4_names:
-        print(f"[rebuild] No MP4 assets in {tag}.", flush=True)
-        return
 
     work_dir = tempfile.mkdtemp(prefix=f"rebuild_{tag}_")
     try:
+        if _rescue_raw_backups_in_release(tag, asset_map, work_dir):
+            vr2 = run_gh(["release", "view", tag, "--json", "assets"], timeout=60)
+            if vr2.returncode == 0 and vr2.stdout.strip():
+                assets = json.loads(vr2.stdout).get("assets") or []
+                asset_map = {a["name"]: int(a.get("size") or 0) for a in assets if a.get("name")}
+
+        mp4_names = sorted([
+            n for n in asset_map
+            if n.endswith(".mp4") and not n.startswith("LIVE_PREVIEW_") and not n.endswith("_sd.mp4")
+        ])
+        if not mp4_names:
+            print(f"[rebuild] No MP4 assets in {tag}.", flush=True)
+            return
+
         parts = []
         for idx, mname in enumerate(mp4_names):
             bname = mname[:-4]

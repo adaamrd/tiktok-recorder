@@ -520,11 +520,26 @@ def main() -> None:
                     cur_size > MIN_VIDEO_BYTES and free_disk > 0 and free_disk < MIN_FREE_DISK_BYTES
                 )
 
-                if not still_open and cur_size > MIN_VIDEO_BYTES and idle_sec > 6:
+                if not still_open and cur_size > MIN_VIDEO_BYTES and idle_sec > 3:
                     finished_raw = seal_and_detach_active(st)
                     fin_bp = strip_raw_suffix(finished_raw) if finished_raw else None
                     if fin_bp:
                         release_mgr.async_upload_stream(u, fin_bp)
+                    # Upstream -automatic_interval 1 sleeps 60s after a stream drop; restart worker immediately
+                    # once the file is safely closed so mid-broadcast CDN reconnects lose ~5s instead of ~65s.
+                    if not st["stopped"] and not stop_requested:
+                        other_raw = [
+                            f for suf in RAW_SUFFIXES
+                            for f in glob.glob(os.path.join(u_dir, f"*{suf}"))
+                            if f not in st["retired"] and os.path.exists(f)
+                        ]
+                        if not other_raw:
+                            print(
+                                f"[main:{u}] Stream file closed; restarting worker immediately to avoid 60s reconnect gap.",
+                                flush=True,
+                            )
+                            graceful_stop(st["proc"], active_file=None, wait_sec=3)
+                            st["proc"] = spawn_recorder_proc(u, u_dir)
                 elif (
                     cur_size >= max_raw_cap
                     or needs_disk_relief

@@ -46,13 +46,13 @@ def find_raw_file(base_prefix: str) -> str | None:
 
 def ffprobe_info(path: str, timeout: int = 35) -> dict:
     if not path or not os.path.exists(path):
-        return {"ok": False, "size": 0, "duration": 0.0, "has_video": False}
+        return {"ok": False, "size": 0, "duration": 0.0, "start_time": 0.0, "has_video": False}
     size = os.path.getsize(path)
     try:
         r = subprocess.run(
             [
                 "ffprobe", "-v", "error",
-                "-show_entries", "stream=codec_type,codec_name,width,height,duration:format=duration",
+                "-show_entries", "stream=codec_type,codec_name,width,height,duration,start_time:format=duration,start_time",
                 "-of", "json", path,
             ],
             capture_output=True,
@@ -60,7 +60,7 @@ def ffprobe_info(path: str, timeout: int = 35) -> dict:
             timeout=timeout,
         )
         if r.returncode != 0 or not r.stdout.strip():
-            return {"ok": False, "size": size, "duration": 0.0, "has_video": False}
+            return {"ok": False, "size": size, "duration": 0.0, "start_time": 0.0, "has_video": False}
         info = json.loads(r.stdout)
         streams = info.get("streams") or []
         vids = [
@@ -69,7 +69,12 @@ def ffprobe_info(path: str, timeout: int = 35) -> dict:
             and int(s.get("width") or 0) >= 16
             and int(s.get("height") or 0) >= 16
         ]
-        fmt_dur = float((info.get("format") or {}).get("duration") or 0.0)
+        fmt = info.get("format") or {}
+        fmt_dur = float(fmt.get("duration") or 0.0)
+        try:
+            fmt_start = max(0.0, float(fmt.get("start_time") or 0.0))
+        except Exception:
+            fmt_start = 0.0
         vid_dur = 0.0
         if vids:
             try:
@@ -81,14 +86,23 @@ def ffprobe_info(path: str, timeout: int = 35) -> dict:
             "ok": len(vids) > 0 and dur >= 1.0,
             "size": size,
             "duration": dur,
+            "start_time": fmt_start,
             "has_video": len(vids) > 0,
         }
     except Exception:
-        return {"ok": False, "size": size, "duration": 0.0, "has_video": False}
+        return {"ok": False, "size": size, "duration": 0.0, "start_time": 0.0, "has_video": False}
+
+
+def _effective_raw_duration(raw_meta: dict) -> float:
+    dur = float(raw_meta.get("duration") or 0.0)
+    st = max(0.0, float(raw_meta.get("start_time") or 0.0))
+    if st > 0.0 and dur > st + 1.0:
+        return dur - st
+    return dur
 
 
 def strict_verify_mp4(raw_path: str | None, mp4_path: str) -> bool:
-    """Verify MP4 integrity using ffprobe duration (>=90%) and flexible size floor (>=70%)."""
+    """Verify MP4 integrity using ffprobe duration (>=90%) and size floor (>=70%), handling mid-stream FLV PTS offsets."""
     if not mp4_path or not os.path.exists(mp4_path):
         return False
     mp4_meta = ffprobe_info(mp4_path)
@@ -98,17 +112,30 @@ def strict_verify_mp4(raw_path: str | None, mp4_path: str) -> bool:
     if raw_path and os.path.exists(raw_path):
         raw_sz = os.path.getsize(raw_path)
         if raw_sz > MIN_VIDEO_BYTES:
-            if mp4_meta["size"] < int(raw_sz * 0.70):
+            size_ratio = mp4_meta["size"] / float(raw_sz)
+            if size_ratio < 0.70:
                 print(f"[media] MP4 failed 70% size floor: mp4={mp4_meta['size']} raw={raw_sz}", flush=True)
                 return False
             raw_meta = ffprobe_info(raw_path)
-            raw_dur = raw_meta.get("duration", 0.0)
-            if raw_dur >= 5.0 and mp4_meta["duration"] < (raw_dur * 0.90):
-                print(
-                    f"[media] MP4 failed 90% duration gate: mp4_dur={mp4_meta['duration']:.1f}s raw_dur={raw_dur:.1f}s",
-                    flush=True,
-                )
-                return False
+            eff_raw_dur = _effective_raw_duration(raw_meta)
+            if eff_raw_dur >= 5.0 and mp4_meta["duration"] < (eff_raw_dur * 0.90):
+                # Mid-stream TikTok FLV streams carry a 0s sequence header + live PTS hours into the broadcast,
+                # inflating ffprobe's raw duration far above actual media length. If >= 90% of raw bytes remuxed
+                # cleanly into a valid MP4, no video was lost.
+                if size_ratio >= 0.90:
+                    print(
+                        f"[media] Mid-stream FLV timestamp offset detected "
+                        f"(raw_dur={eff_raw_dur:.1f}s vs true mp4_dur={mp4_meta['duration']:.1f}s, "
+                        f"size_ratio={size_ratio:.3f}); accepting verified MP4.",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[media] MP4 failed 90% duration gate: mp4_dur={mp4_meta['duration']:.1f}s "
+                        f"raw_dur={eff_raw_dur:.1f}s size_ratio={size_ratio:.3f}",
+                        flush=True,
+                    )
+                    return False
     return True
 
 
@@ -361,14 +388,19 @@ def remux_and_split_if_needed(raw_path: str, clean_prefix: str) -> list[dict]:
         raw_sz_for_split = raw_sz
 
     raw_meta = ffprobe_info(raw_path_for_split)
-    raw_dur = raw_meta.get("duration", 0.0)
+    eff_raw_dur = _effective_raw_duration(raw_meta)
+    # Guard against mid-stream FLV timestamp offsets inflating duration for segment_time sizing
+    if eff_raw_dur > 60.0 and (raw_sz_for_split / eff_raw_dur) < 75_000.0:
+        est_base_dur = max(600.0, raw_sz_for_split / 260_000.0)
+    else:
+        est_base_dur = eff_raw_dur
     out_dir = os.path.dirname(clean_prefix)
     tmp_stem = os.path.basename(clean_prefix)
 
     n_parts = max(2, math.ceil(raw_sz_for_split / float(TARGET_SEGMENT_BYTES)))
     rows: list[dict] = []
     for attempt in range(3):
-        est_dur = raw_dur if raw_dur >= 60.0 else (n_parts * 3600.0)
+        est_dur = est_base_dur if est_base_dur >= 60.0 else (n_parts * 3600.0)
         seg_time = max(120, int(math.ceil(est_dur / float(n_parts))))
         rows = _run_keyframe_segment_split(raw_path_for_split, out_dir, f"{tmp_stem}_a{attempt}", seg_time)
         if not rows:
@@ -376,13 +408,14 @@ def remux_and_split_if_needed(raw_path: str, clean_prefix: str) -> list[dict]:
         tot_sz = sum(r["size"] for r in rows)
         tot_dur = sum(r["duration"] for r in rows)
         max_seg_sz = max(r["size"] for r in rows)
-        size_ok = tot_sz >= int(raw_sz_for_split * 0.70)
-        dur_ok = (raw_dur < 5.0) or (tot_dur >= raw_dur * 0.90)
+        size_ratio = tot_sz / float(max(1, raw_sz_for_split))
+        size_ok = size_ratio >= 0.70
+        dur_ok = (eff_raw_dur < 5.0) or (tot_dur >= eff_raw_dur * 0.90) or (size_ratio >= 0.90)
         if size_ok and dur_ok and max_seg_sz <= HARD_ASSET_CAP_BYTES:
             break
         print(
             f"[media] Split attempt {attempt + 1} check: parts={len(rows)} max_mb={max_seg_sz/1e6:.1f} "
-            f"size_ok={size_ok} dur_ok={dur_ok}",
+            f"size_ok={size_ok} dur_ok={dur_ok} ratio={size_ratio:.3f}",
             flush=True,
         )
         _cleanup_seg_temps(rows)
@@ -456,8 +489,8 @@ def remux_preview_snapshot(active_raw: str, work_dir: str, out_mp4: str, timeout
         input_seek: list[str] = []
         if snap_bytes > 1_800_000_000:
             meta_raw = ffprobe_info(tmp_raw)
-            dur_raw = meta_raw.get("duration", 0.0)
-            if dur_raw > 600.0:
+            dur_raw = _effective_raw_duration(meta_raw)
+            if dur_raw > 600.0 and (snap_bytes / dur_raw) >= 75_000.0:
                 keep_dur = max(600.0, dur_raw * (1_650_000_000.0 / float(snap_bytes)))
                 chat_offset = max(0.0, dur_raw - keep_dur)
                 input_seek = ["-ss", f"{chat_offset:.2f}"]
