@@ -44,6 +44,50 @@ def delete_exact_releases(tags: list[str]) -> None:
     print(f"[cleanup] Deleted {deleted}/{len(tags)} specified releases.", flush=True)
 
 
+def _repair_misnamed_time_only_assets(tag: str, asset_map: dict[str, int], work_dir: str) -> bool:
+    """Repair any date-stripped stream_HH-MM-SS assets (e.g. stream_00-46-13 -> stream_2026.12.09_00-46-13)."""
+    known_fixes = {
+        "v-f_oody7-1796772811": {
+            "stream_00-46-13.mp4": "stream_2026.12.09_00-46-13.mp4",
+            "stream_00-46-13_audio.m4a": "stream_2026.12.09_00-46-13_audio.m4a",
+            "stream_00-46-13_thumbs.jpg": "stream_2026.12.09_00-46-13_thumbs.jpg",
+        }
+    }
+    rename_map = known_fixes.get(tag) or {}
+    changed = False
+    for old_name, new_name in rename_map.items():
+        if old_name not in asset_map:
+            continue
+        if new_name in asset_map and asset_map[new_name] >= int(asset_map[old_name] * 0.98):
+            del_r = run_gh(["release", "delete-asset", tag, old_name, "--yes"], timeout=60)
+            print(f"[repair:{tag}] Target {new_name} already present; removed duplicate {old_name} (rc={del_r.returncode}).", flush=True)
+            changed = True
+            continue
+        dl = subprocess.run(
+            ["gh", "release", "download", tag, "-p", old_name, "-D", work_dir, "--clobber"],
+            check=False,
+            timeout=600,
+        )
+        old_local = os.path.join(work_dir, old_name)
+        new_local = os.path.join(work_dir, new_name)
+        if dl.returncode != 0 or not os.path.exists(old_local):
+            print(f"[repair:{tag}] Failed downloading {old_name}.", flush=True)
+            continue
+        os.replace(old_local, new_local)
+        up = run_gh(["release", "upload", tag, new_local, "--clobber"], timeout=600)
+        try:
+            os.remove(new_local)
+        except Exception:
+            pass
+        if up.returncode == 0:
+            del_r = run_gh(["release", "delete-asset", tag, old_name, "--yes"], timeout=60)
+            print(f"[repair:{tag}] Renamed {old_name} -> {new_name} (delete old rc={del_r.returncode}).", flush=True)
+            changed = True
+        else:
+            print(f"[repair:{tag}] Upload failed for {new_name}: {up.stderr.strip()}", flush=True)
+    return changed
+
+
 def _rescue_raw_backups_in_release(tag: str, asset_map: dict[str, int], work_dir: str) -> bool:
     """Convert any salvage *_RAW_BACKUP.(flv|ts) assets into proper stream_*.mp4 + audio + thumbs."""
     raw_backups = sorted(
@@ -55,7 +99,12 @@ def _rescue_raw_backups_in_release(tag: str, asset_map: dict[str, int], work_dir
     changed = False
     for rname in raw_backups:
         stem = re.sub(r"_RAW_BACKUP\.(flv|ts)$", "", rname)
-        clean_stem = re.sub(r"^TK_[a-zA-Z0-9._]+_", "stream_", stem)
+        # Preserve YYYY.MM.DD_HH-MM-SS date prefix using non-greedy user match
+        m_dated = re.match(r"^TK_(.+?)_(\d{4}\.\d{2}\.\d{2}_\d{2}-\d{2}-\d{2}.*)$", stem)
+        if m_dated:
+            clean_stem = "stream_" + m_dated.group(2)
+        else:
+            clean_stem = re.sub(r"^TK_[^_]+_", "stream_", stem)
         if not clean_stem.startswith("stream_"):
             clean_stem = "stream_" + clean_stem
         target_mp4_name = clean_stem + ".mp4"
@@ -127,7 +176,9 @@ def rebuild_release_player(tag: str) -> None:
 
     work_dir = tempfile.mkdtemp(prefix=f"rebuild_{tag}_")
     try:
-        if _rescue_raw_backups_in_release(tag, asset_map, work_dir):
+        repaired = _repair_misnamed_time_only_assets(tag, asset_map, work_dir)
+        rescued = _rescue_raw_backups_in_release(tag, asset_map, work_dir)
+        if repaired or rescued:
             vr2 = run_gh(["release", "view", tag, "--json", "assets"], timeout=60)
             if vr2.returncode == 0 and vr2.stdout.strip():
                 assets = json.loads(vr2.stdout).get("assets") or []
