@@ -3,8 +3,13 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 
-CORE_TARGETS = ["f_oody7"]
-ICONS = {"f_oody7": "🟣"}
+CORE_TARGETS = ["f_oody7", ".p2jt"]
+ICONS = {"f_oody7": "🟣", ".p2jt": "🔵"}
+
+# Fast live-start detection (15s direct probe + periodic TikRec fallback, 20s error retry)
+FAST_POLL_SEC = 15
+FAST_RETRY_SEC = 20
+TIKREC_MIN_GAP_SEC = 45
 
 REPO = os.environ.get("REPO") or os.environ.get("GH_REPO") or "adaamrd/tiktok-recorder"
 OUT_DIR = os.path.abspath("recordings")

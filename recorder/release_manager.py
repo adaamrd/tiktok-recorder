@@ -100,9 +100,14 @@ def _reclaim_nonessential_sd_space(target_bytes: int, preferred_sd_raw: str | No
     candidates: list[str] = []
     if preferred_sd_raw and os.path.exists(preferred_sd_raw):
         candidates.append(preferred_sd_raw)
-    for p in glob.glob(os.path.join(OUT_DIR, "*", "*.sd_raw")):
-        if p not in candidates and os.path.exists(p):
-            candidates.append(p)
+    if os.path.isdir(OUT_DIR):
+        for entry in os.listdir(OUT_DIR):
+            sub = os.path.join(OUT_DIR, entry)
+            if not os.path.isdir(sub):
+                continue
+            for p in glob.glob(os.path.join(sub, "*.sd_raw")):
+                if p not in candidates and os.path.exists(p):
+                    candidates.append(p)
     for p in candidates:
         if get_free_disk_bytes(OUT_DIR) >= target_bytes:
             break

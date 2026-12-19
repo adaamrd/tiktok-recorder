@@ -12,7 +12,10 @@ from datetime import datetime
 from recorder.chat_client import flush_pre_events, start_chat_thread
 from recorder.config import (
     DISK_RELIEF_THRESHOLD_BYTES,
+    FAST_POLL_SEC,
+    FAST_RETRY_SEC,
     MAX_CONCURRENT_GUESTS,
+    TIKREC_MIN_GAP_SEC,
     MAX_CONTINUOUS_RAW_BYTES,
     MIN_FREE_DISK_BYTES,
     MIN_VIDEO_BYTES,
@@ -163,15 +166,26 @@ def _dispatch_overlap_successor() -> None:
 
 
 def spawn_recorder_proc(u: str, u_dir: str) -> subprocess.Popen:
-    cmd = [
-        os.path.expanduser("~/.local/bin/uv"), "run", "python", "src/main.py",
-        "-user", u, "-mode", "automatic", "-automatic_interval", "1",
-        "-no-update-check", "-output", u_dir,
-    ]
+    venv_py = os.path.abspath(os.path.join("tiktok-live-recorder", ".venv", "bin", "python"))
+    if os.path.isfile(venv_py):
+        cmd = [
+            venv_py, "src/main.py",
+            "-user", u, "-mode", "automatic", "-automatic_interval", "1",
+            "-no-update-check", "-output", u_dir,
+        ]
+    else:
+        cmd = [
+            os.path.expanduser("~/.local/bin/uv"), "run", "python", "src/main.py",
+            "-user", u, "-mode", "automatic", "-automatic_interval", "1",
+            "-no-update-check", "-output", u_dir,
+        ]
     clean_env = {
         k: v for k, v in os.environ.items()
         if k not in ("GH_TOKEN", "TIKTOK_COOKIES", "EULERSTREAM_API_KEY", "SIGN_API_KEY")
     }
+    clean_env.setdefault("FAST_POLL_SEC", str(FAST_POLL_SEC))
+    clean_env.setdefault("FAST_RETRY_SEC", str(FAST_RETRY_SEC))
+    clean_env.setdefault("TIKREC_MIN_GAP_SEC", str(TIKREC_MIN_GAP_SEC))
     return subprocess.Popen(cmd, cwd="tiktok-live-recorder", env=clean_env, start_new_session=True)
 
 

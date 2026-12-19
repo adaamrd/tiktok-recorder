@@ -116,7 +116,7 @@ class SDCapture:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=wait_sec)
 
-    def _fetch_sd_url_once(self) -> tuple[str | None, bool]:
+    def _fetch_sd_url_once(self, use_cookies: bool = True) -> tuple[str | None, bool]:
         try:
             from curl_cffi import requests as cf_requests
         except Exception:
@@ -124,22 +124,23 @@ class SDCapture:
         headers = {
             "Accept": "application/json, text/plain, */*",
             "Referer": f"https://www.tiktok.com/@{self.username}/live",
-            "x-tt-target-idc": self.idc,
         }
         base_params = {
             "aid": "1988",
             "app_name": "tiktok_web",
             "device_platform": "web_pc",
         }
-        if self.ms_token:
-            base_params["msToken"] = self.ms_token
+        if use_cookies and self.cookie_jar:
+            headers["x-tt-target-idc"] = self.idc
+            if self.ms_token:
+                base_params["msToken"] = self.ms_token
 
         room_id = ""
         try:
             with cf_requests.Session(
                 impersonate="chrome",
                 headers=headers,
-                cookies=self.cookie_jar,
+                cookies=self.cookie_jar if use_cookies else {},
                 timeout=15,
             ) as sess:
                 # 1) Primary web room endpoint
@@ -192,15 +193,20 @@ class SDCapture:
         return None, False
 
     def _fetch_sd_url(self) -> tuple[str | None, bool]:
-        sd_url, is_hls = self._fetch_sd_url_once()
+        # Try anonymous first if cookies may be stale, then cookies as fallback
+        sd_url, is_hls = self._fetch_sd_url_once(use_cookies=False)
         if sd_url or self.stop_event.is_set():
             return sd_url, is_hls
+        if self.cookie_jar:
+            sd_url, is_hls = self._fetch_sd_url_once(use_cookies=True)
+            if sd_url or self.stop_event.is_set():
+                return sd_url, is_hls
         # One short retry after 5s in case stream metadata was still warming up
         for _ in range(5):
             if self.stop_event.is_set():
                 return None, False
             time.sleep(1)
-        return self._fetch_sd_url_once()
+        return self._fetch_sd_url_once(use_cookies=False)
 
     def _run(self) -> None:
         if self.stop_event.is_set():
