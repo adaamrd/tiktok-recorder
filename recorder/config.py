@@ -122,15 +122,38 @@ def get_cookie_bundle() -> tuple[dict[str, str], str, str, str]:
     return jar, sid, idc, ms_token
 
 
+def validate_cookie_jar(cookie_jar: dict[str, str], idc: str, ms_token: str = "") -> bool:
+    """Verify session cookies once at startup so expired cookies never poison upstream requests."""
+    if not cookie_jar:
+        return False
+    try:
+        from curl_cffi import requests as cf_requests
+        params = {"aid": "1988", "app_name": "tiktok_web", "device_platform": "web_pc"}
+        if ms_token:
+            params["msToken"] = ms_token
+        headers = {
+            "Accept": "application/json, text/plain, */*",
+            "Referer": "https://www.tiktok.com/live",
+            "x-tt-target-idc": idc,
+        }
+        with cf_requests.Session(impersonate="chrome", headers=headers, cookies=cookie_jar, timeout=10) as sess:
+            r = sess.get("https://www.tiktok.com/passport/web/account/info/", params=params)
+            if r.status_code == 200 and r.content:
+                pdata = r.json().get("data") or {}
+                return bool(pdata.get("user_id_str") or pdata.get("user_id") or pdata.get("username"))
+    except Exception:
+        pass
+    return False
+
+
 def write_upstream_cookies_json(sid: str, idc: str) -> None:
-    if not sid:
-        return
     c_path = os.path.join("tiktok-live-recorder", "src", "cookies.json")
     if not os.path.isdir(os.path.dirname(c_path)):
         return
+    payload = {"sessionid_ss": sid, "tt-target-idc": idc} if sid else {}
     try:
         with open(c_path, "w", encoding="utf-8") as cf:
-            json.dump({"sessionid_ss": sid, "tt-target-idc": idc}, cf)
+            json.dump(payload, cf)
     except Exception:
         pass
 

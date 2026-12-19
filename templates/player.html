@@ -352,6 +352,7 @@ var preloadedPartIdx = -1;
 var preloadReady = false;
 var mediaErrRetries = 0;
 var badgeTimer = null;
+var pendingQualityMetaHandler = null;
 
 function savePrefs() {
   try {
@@ -550,8 +551,13 @@ function switchQualitySource(targetQ, reasonMsg) {
   isTransitioningPart = wasPlaying;
   vid.src = newUrl;
   vid.load();
+  if (pendingQualityMetaHandler) {
+    vid.removeEventListener('loadedmetadata', pendingQualityMetaHandler);
+    pendingQualityMetaHandler = null;
+  }
   var onMeta = function() {
     vid.removeEventListener('loadedmetadata', onMeta);
+    if (pendingQualityMetaHandler === onMeta) pendingQualityMetaHandler = null;
     if (resumeTime > 0.5 && vid.duration && isFinite(vid.duration)) {
       try { vid.currentTime = Math.min(Math.max(0, vid.duration - 1.5), resumeTime); } catch(e){}
     }
@@ -559,6 +565,7 @@ function switchQualitySource(targetQ, reasonMsg) {
     if (wasPlaying) vid.play().catch(function(){ isTransitioningPart = false; });
     else isTransitioningPart = false;
   };
+  pendingQualityMetaHandler = onMeta;
   vid.addEventListener('loadedmetadata', onMeta);
   if (reasonMsg) showBadge(reasonMsg, 1800);
 }
@@ -1256,17 +1263,23 @@ function addChatRow(ev) {
 }
 
 function findChatAt(sec) {
-  var lo = 0, hi = EVENTS.length - 1, best = null;
+  if (!EVENTS.length) return '';
+  var lo = 0, hi = EVENTS.length - 1, pos = -1;
   while (lo <= hi) {
     var mid = (lo + hi) >> 1;
     if (EVENTS[mid].t <= sec) {
-      if (EVENTS[mid].type === 'chat') best = EVENTS[mid];
+      pos = mid;
       lo = mid + 1;
     } else {
       hi = mid - 1;
     }
   }
-  return best ? (best.u + ': ' + best.c) : '';
+  for (var i = pos; i >= 0 && i >= pos - 20; i--) {
+    if (EVENTS[i].type === 'chat' || EVENTS[i].type === 'gift') {
+      return EVENTS[i].u + ': ' + EVENTS[i].c;
+    }
+  }
+  return '';
 }
 
 function scheduleHideSeekPreview() {

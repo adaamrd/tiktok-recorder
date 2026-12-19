@@ -13,7 +13,8 @@ from recorder.config import (
     TARGET_SEGMENT_BYTES,
 )
 
-MIN_VALID_THUMB_BYTES = 10_000
+MIN_VALID_THUMB_BYTES = 12_000
+PREFERRED_THUMB_BYTES = 40_000
 MIN_VALID_AUDIO_BYTES = 50_000
 RAW_SUFFIXES = ("_flv.mp4", "_hls.ts")
 
@@ -550,7 +551,7 @@ def generate_sprite_sheet(mp4_path: str, out_jpg: str, timeout: int = 180) -> bo
         "tile=10x10"
     )
 
-    def _run(extra_input_args: list[str], tmo: int) -> bool:
+    def _run(extra_input_args: list[str], tmo: int, min_bytes: int = PREFERRED_THUMB_BYTES) -> bool:
         cmd = [
             "ffmpeg", "-y",
             "-err_detect", "ignore_err",
@@ -573,22 +574,25 @@ def generate_sprite_sheet(mp4_path: str, out_jpg: str, timeout: int = 180) -> bo
             return (
                 res.returncode == 0
                 and os.path.exists(out_jpg)
-                and os.path.getsize(out_jpg) >= MIN_VALID_THUMB_BYTES
+                and os.path.getsize(out_jpg) >= min_bytes
             )
         except Exception:
             return False
 
-    if _run(["-skip_frame", "nokey"], timeout):
+    if _run(["-skip_frame", "nokey"], timeout, PREFERRED_THUMB_BYTES):
         return True
 
-    # Fast fallback: decode reference frames only (works when nokey yields empty/corrupt tiles)
-    if _run(["-skip_frame", "noref"], max(150, timeout)):
+    # Fast fallback: decode reference frames only (fixes sparse/blank nokey tile grids)
+    if _run(["-skip_frame", "noref"], max(150, timeout), PREFERRED_THUMB_BYTES):
         return True
 
-    if dur < 1200.0 and _run([], 100):
+    if dur < 1200.0 and _run([], 100, MIN_VALID_THUMB_BYTES):
         return True
 
-    if os.path.exists(out_jpg) and os.path.getsize(out_jpg) < MIN_VALID_THUMB_BYTES:
+    if os.path.exists(out_jpg) and os.path.getsize(out_jpg) >= MIN_VALID_THUMB_BYTES:
+        return True
+
+    if os.path.exists(out_jpg):
         try:
             os.remove(out_jpg)
         except Exception:

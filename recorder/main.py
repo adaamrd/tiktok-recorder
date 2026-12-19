@@ -33,6 +33,7 @@ from recorder.config import (
     get_cookie_bundle,
     get_initial_users,
     get_max_seconds,
+    validate_cookie_jar,
     write_upstream_cookies_json,
 )
 from recorder.guest_hunter import GuestHunter
@@ -316,7 +317,15 @@ def main() -> None:
     global stop_requested
     os.makedirs(OUT_DIR, exist_ok=True)
     cookie_jar, sid, idc, ms_token = get_cookie_bundle()
-    write_upstream_cookies_json(sid, idc)
+    if os.environ.get("FLUSH_ONLY") != "1":
+        cookies_valid = validate_cookie_jar(cookie_jar, idc, ms_token) if sid else False
+        if cookies_valid:
+            print("[main] Startup cookie check: VALID -> injecting into upstream.", flush=True)
+            write_upstream_cookies_json(sid, idc)
+        else:
+            if sid:
+                print("[main] Startup cookie check: EXPIRED/REJECTED -> upstream using clean anonymous mode.", flush=True)
+            write_upstream_cookies_json("", idc)
 
     def is_global_stop() -> bool:
         return stop_requested

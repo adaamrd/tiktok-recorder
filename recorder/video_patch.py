@@ -81,6 +81,7 @@ def _vp_fast_get_room_id_from_user(self, user: str) -> str | None:
     try:
         resp = self.http_client.get(
             f"{self.API_URL}?aid=1988&app_name=tiktok_web&device_platform=web_pc&sourceType=54&uniqueId={u_key}",
+            headers={"Referer": f"https://www.tiktok.com/@{u_key}/live"},
             timeout=10,
         )
         if resp.status_code == 200 and resp.content:
@@ -91,9 +92,9 @@ def _vp_fast_get_room_id_from_user(self, user: str) -> str | None:
                 usr = data.get("user") or {}
                 rid = str(lr.get("roomId") or usr.get("roomId") or "").strip()
                 st = lr.get("status")
-                if st in (2, "2") and rid.isdigit() and rid != "0":
+                if st in (2, 3, "2", "3") and rid.isdigit() and rid != "0":
                     return rid
-                if (usr.get("id") or usr.get("uid") or usr.get("uniqueId")) and st in (3, 4, "3", "4", None):
+                if (usr.get("id") or usr.get("uid") or usr.get("uniqueId")) and st in (4, "4", 0, "0", None):
                     direct_offline = True
     except Exception:
         pass
