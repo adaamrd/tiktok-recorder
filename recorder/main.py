@@ -47,7 +47,7 @@ from recorder.media import (
 from recorder.release_manager import ReleaseManager
 from recorder.sd_capture import SDCapture
 
-HANDOFF_LEAD_SEC = 75
+HANDOFF_LEAD_SEC = 120
 DISK_RELIEF_COOLDOWN_SEC = 60
 
 stop_requested = False

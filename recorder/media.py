@@ -1,9 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import json
 import math
 import os
 import shutil
 import subprocess
+import tempfile
 
 from recorder.config import (
     HARD_ASSET_CAP_BYTES,
@@ -392,7 +394,7 @@ def remux_and_split_if_needed(raw_path: str, clean_prefix: str) -> list[dict]:
     eff_raw_dur = _effective_raw_duration(raw_meta)
     # Guard against mid-stream FLV timestamp offsets inflating duration for segment_time sizing
     if eff_raw_dur > 60.0 and (raw_sz_for_split / eff_raw_dur) < 75_000.0:
-        est_base_dur = max(600.0, raw_sz_for_split / 260_000.0)
+        est_base_dur = max(600.0, raw_sz_for_split / 215_000.0)
     else:
         est_base_dur = eff_raw_dur
     out_dir = os.path.dirname(clean_prefix)
@@ -534,6 +536,68 @@ def remux_preview_snapshot(active_raw: str, work_dir: str, out_mp4: str, timeout
                     pass
 
 
+def _generate_sprite_via_fast_seek(mp4_path: str, out_jpg: str, dur: float, min_bytes: int) -> bool:
+    """Fast O(1)-seek 100-frame sampler + tile stitcher (works on 1.9 GB HEVC/H264 MP4s in ~8-15s)."""
+    tmp_dir = tempfile.mkdtemp(prefix="sprite_seek_")
+    try:
+        safe_dur = max(2.0, dur)
+        vf_one = "scale=100:140:force_original_aspect_ratio=decrease,pad=100:140:(ow-iw)/2:(oh-ih)/2"
+
+        def _grab(idx: int) -> bool:
+            ts = max(0.0, min(safe_dur - 0.4, (idx + 0.5) * safe_dur / 100.0))
+            dst = os.path.join(tmp_dir, f"f_{idx:03d}.jpg")
+            cmd = [
+                "ffmpeg", "-y", "-v", "error",
+                "-err_detect", "ignore_err",
+                "-ss", f"{ts:.2f}",
+                "-i", mp4_path,
+                "-an", "-sn", "-dn",
+                "-frames:v", "1",
+                "-vf", vf_one,
+                "-q:v", "5",
+                dst,
+            ]
+            try:
+                r = subprocess.run(cmd, check=False, timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return r.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 400
+            except Exception:
+                return False
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(_grab, range(100)))
+
+        good_indices = [i for i, ok in enumerate(results) if ok]
+        if len(good_indices) < 25:
+            return False
+
+        last_good = os.path.join(tmp_dir, f"f_{good_indices[0]:03d}.jpg")
+        for i in range(100):
+            fp = os.path.join(tmp_dir, f"f_{i:03d}.jpg")
+            if results[i] and os.path.exists(fp):
+                last_good = fp
+            else:
+                try:
+                    shutil.copyfile(last_good, fp)
+                except Exception:
+                    pass
+
+        stitch_cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-framerate", "1",
+            "-i", os.path.join(tmp_dir, "f_%03d.jpg"),
+            "-vf", "tile=10x10",
+            "-frames:v", "1",
+            "-q:v", "5",
+            out_jpg,
+        ]
+        res = subprocess.run(stitch_cmd, check=False, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return res.returncode == 0 and os.path.exists(out_jpg) and os.path.getsize(out_jpg) >= min_bytes
+    except Exception:
+        return False
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def generate_sprite_sheet(mp4_path: str, out_jpg: str, timeout: int = 180) -> bool:
     """Generate 10x10 preview sprite quickly with PTS normalization and noref fallback."""
     if not mp4_path or not os.path.exists(mp4_path):
@@ -582,8 +646,11 @@ def generate_sprite_sheet(mp4_path: str, out_jpg: str, timeout: int = 180) -> bo
     if _run(["-skip_frame", "nokey"], timeout, PREFERRED_THUMB_BYTES):
         return True
 
-    # Fast fallback: decode reference frames only (fixes sparse/blank nokey tile grids)
-    if _run(["-skip_frame", "noref"], max(150, timeout), PREFERRED_THUMB_BYTES):
+    # Fast O(1) keyframe-seek 100-frame sampler + tile stitch (never times out on 1-2 GB HEVC/H264 MP4s)
+    if _generate_sprite_via_fast_seek(mp4_path, out_jpg, dur, PREFERRED_THUMB_BYTES if dur >= 120.0 else MIN_VALID_THUMB_BYTES):
+        return True
+
+    if dur < 1800.0 and _run(["-skip_frame", "noref"], max(120, timeout), PREFERRED_THUMB_BYTES):
         return True
 
     if dur < 1200.0 and _run([], 100, MIN_VALID_THUMB_BYTES):

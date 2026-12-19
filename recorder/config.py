@@ -15,9 +15,9 @@ REPO = os.environ.get("REPO") or os.environ.get("GH_REPO") or "adaamrd/tiktok-re
 OUT_DIR = os.path.abspath("recordings")
 
 # Upload per-file limit (safely below GitHub's 2 GiB = 2,147,483,648 bytes cap)
-SPLIT_SIZE_BYTES = 1_850_000_000
-TARGET_SEGMENT_BYTES = 1_650_000_000
-HARD_ASSET_CAP_BYTES = 1_980_000_000
+SPLIT_SIZE_BYTES = 1_900_000_000
+TARGET_SEGMENT_BYTES = 1_750_000_000
+HARD_ASSET_CAP_BYTES = 2_000_000_000
 
 # Continuous recording ceilings (single stream vs multi-stream adaptive caps)
 MAX_CONTINUOUS_RAW_BYTES = 6_000_000_000

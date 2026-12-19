@@ -143,24 +143,37 @@ class GuestHunter:
         return p
 
     def _resolve_target_user_ids(self, sess) -> None:
+        from curl_cffi import requests as cf_requests
         for target in CORE_TARGETS:
             if target in self.target_user_ids:
                 continue
-            try:
-                r = sess.get(
-                    "https://www.tiktok.com/api-live/user/room/",
-                    params=self._base_params({"sourceType": "54", "uniqueId": target}),
-                )
-                if r.status_code == 200 and r.content:
-                    data = r.json().get("data") or {}
-                    user = data.get("user") or {}
-                    uid = str(user.get("id") or user.get("uid") or "").strip()
-                    if uid.isdigit() and len(uid) >= 6:
-                        self.target_user_ids[target] = uid
-                        print(f"[guest_hunter] Resolved {target} user_id={uid}", flush=True)
-                        continue
-            except Exception:
-                pass
+            for use_sess in (True, False):
+                try:
+                    if use_sess:
+                        r = sess.get(
+                            "https://www.tiktok.com/api-live/user/room/",
+                            params=self._base_params({"sourceType": "54", "uniqueId": target}),
+                        )
+                    else:
+                        r = cf_requests.get(
+                            "https://www.tiktok.com/api-live/user/room/",
+                            params={"aid": "1988", "app_name": "tiktok_web", "device_platform": "web_pc", "sourceType": "54", "uniqueId": target},
+                            headers={"Accept": "application/json, text/plain, */*", "Referer": f"https://www.tiktok.com/@{target}/live"},
+                            impersonate="chrome",
+                            timeout=12,
+                        )
+                    if r.status_code == 200 and r.content:
+                        data = r.json().get("data") or {}
+                        user = data.get("user") or {}
+                        uid = str(user.get("id") or user.get("uid") or "").strip()
+                        if uid.isdigit() and len(uid) >= 6:
+                            self.target_user_ids[target] = uid
+                            print(f"[guest_hunter] Resolved {target} user_id={uid}", flush=True)
+                            break
+                except Exception:
+                    pass
+            if target in self.target_user_ids:
+                continue
             try:
                 r = sess.get(f"https://www.tiktok.com/@{target}")
                 if r.status_code == 200 and r.text:
